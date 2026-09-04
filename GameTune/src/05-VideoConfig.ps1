@@ -1,11 +1,15 @@
 #requires -Version 5.1
 <#
-    GameTune - Valve KeyValues engine for Apex's videoconfig.txt.
+    GameTune - Valve KeyValues engine.
 
-    The file is a flat block of "key" "value" pairs wrapped in a named
-    root. Apex rewrites it wholesale every time the game exits, so this
-    engine keeps key order and the file's exact whitespace style, which
-    makes our writes indistinguishable from the game's own.
+    Handles Apex's videoconfig.txt and CS2's cs2_video.txt. Both are a flat
+    block of "key" "value" pairs wrapped in a named root, and both games
+    rewrite the file wholesale every time they exit, so this engine keeps
+    key order and the file's exact whitespace style, which makes our writes
+    indistinguishable from the game's own.
+
+    Apex writes LF, CS2 writes CRLF. Every line-anchored regex here has to
+    say (?=\r?$) rather than $, because .NET anchors $ before \n only.
 #>
 
 function ConvertFrom-GTVideoConfig {
@@ -18,7 +22,10 @@ function ConvertFrom-GTVideoConfig {
     $kv = [ordered]@{}
     if (-not $Text) { return $kv }
 
-    foreach ($m in [regex]::Matches($Text, '(?m)^[ \t]*"([^"]+)"[ \t]+"([^"]*)"[ \t]*$')) {
+    # The (?=\r?$) is load bearing: with a plain $ this returns nothing at
+    # all from CS2's CRLF file, and a zero-key parse looks like a missing
+    # file rather than a broken regex.
+    foreach ($m in [regex]::Matches($Text, '(?m)^[ \t]*"([^"]+)"[ \t]+"([^"]*)"[ \t]*(?=\r?$)')) {
         $kv[$m.Groups[1].Value] = $m.Groups[2].Value
     }
     return $kv

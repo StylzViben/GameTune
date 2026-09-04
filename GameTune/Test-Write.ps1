@@ -183,6 +183,53 @@ try {
         Write-Host "`n== steam launch options ==  SKIP (no account with an Apex block)" -ForegroundColor Yellow
     }
 
+    <#
+        The crosshair block against the real CS2 autoexec on this machine.
+        Everything outside the two banners has to come back byte identical:
+        the block is written into a config someone wrote by hand, and eating
+        one of their lines would be the worst thing this page could do.
+    #>
+    Write-Host "`n== cs2 crosshair block ==" -ForegroundColor Cyan
+    $cs2 = Get-GTCs2 -Machine (Get-GTMachine)
+    if ($cs2 -and (Test-Path -LiteralPath $cs2.AutoexecPath)) {
+        $orig = Read-GTText $cs2.AutoexecPath
+        Write-Host "  $($cs2.AutoexecPath)" -ForegroundColor DarkGray
+        Write-Host "  $($orig.Length) chars, $((($orig -split "`n").Count)) lines" -ForegroundColor DarkGray
+
+        $one = @{ Name = 'long range'; Key = 'kp_end'
+            Code = 'CSGO-Cn37R-YE7vo-pLCAL-aURmZ-z6zkG'; C = (New-GTCs2Crosshair)
+        }
+        $withBlock = Set-GTCs2XhBlock -Text $orig -Crosshairs @($one)
+
+        Assert 'block was added' ($withBlock -ne $orig) ''
+        Assert 'the original text is still a prefix' ($withBlock.StartsWith($orig.TrimEnd("`r", "`n"))) ''
+        Assert 'removing it again restores the file byte for byte' (
+            (Set-GTCs2XhBlock -Text $withBlock -Crosshairs @()) -ceq $orig) 'not byte identical'
+
+        # Line endings are the file's own, not whatever this machine defaults to.
+        $nl = Get-GTNewline $orig
+        $added = $withBlock.Substring($orig.Length)
+        Assert 'the block uses the file own line endings' (
+            $nl -eq "`n" -or $added -notmatch "(?<!`r)`n") "file uses $(if($nl -eq "`r`n"){'CRLF'}else{'LF'})"
+
+        # Every line the user already had must survive unchanged.
+        $before = @($orig -split "\r?\n")
+        $after = @($withBlock -split "\r?\n")
+        $lost = @($before | Where-Object { $_ -and ($after -cnotcontains $_) })
+        Assert 'no existing line was changed or lost' ($lost.Count -eq 0) ($lost -join ' | ')
+
+        # A hand-written line is only rewritten when the key is asked for.
+        $capped = Set-GTCvar -Text $orig -Key 'fps_max' -Value '400' -AddUnder 'FPS'
+        Assert 'fps_max lands under the file own FPS banner' (
+            $capped -match '(?m)^//\s*-+\s*FPS\s*-+\s*$\r?\n(?:.*\r?\n)*?fps_max 400\b') 'not in the FPS section'
+        Assert 'fps_max is written unquoted, like its neighbours' (
+            $capped -match '(?m)^fps_max 400\s*(?=\r?$)') 'quoted in an unquoted file'
+        Assert 'nothing else moved' (
+            @(@($capped -split "\r?\n") | Where-Object { $_ -and ($before -cnotcontains $_) }).Count -eq 1) ''
+    } else {
+        Write-Host '  SKIP (no CS2 autoexec.cfg on this PC)' -ForegroundColor Yellow
+    }
+
     Write-Host "`n== file that did not exist is removed on revert ==" -ForegroundColor Cyan
     $fresh = Join-Path $tmp 'new-autoexec.cfg'
     Save-GTFileWithBackup -Key 't.new' -Path $fresh -Text "fps_max `"0`"`n"

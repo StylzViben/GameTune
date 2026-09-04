@@ -30,6 +30,8 @@ if ($logo) { $script:U.BrandLogo.Source = $logo }
 $script:S.Machine = Get-GTMachine
 Initialize-GTGames -Machine $script:S.Machine
 Initialize-GTApexState
+Initialize-GTFortniteState
+Initialize-GTCs2State
 $script:S.Ready = $true
 
 # Render the window's content off screen at a fixed size.
@@ -74,4 +76,28 @@ $script:S.Tab = 'video'; Save-Page 'apex-video' { Show-GTApex } 1500
 $script:S.Tab = 'autoexec'; Save-Page 'apex-autoexec' { Show-GTApexTab } 1100
 $script:S.Tab = 'gameplay'; Save-Page 'apex-gameplay' { Show-GTApexTab } 1700
 $script:S.Tab = 'launch'; Save-Page 'apex-launch' { Show-GTApexTab } 1700
+Save-Page 'fortnite' { Show-GTFortnite } 1500
+$script:S.FnOpen = @{ 'Quality' = $true; 'Audio' = $true }
+Save-Page 'fortnite-open' { Show-GTFortnitePage } 2100
+$script:S.Cs2Tab = 'video'; Save-Page 'cs2-video' { Show-GTCs2 } 1500
+$script:S.Cs2Open = @{}
+foreach ($g in $script:GTCs2VideoGroups) { $script:S.Cs2Open[$g.Name] = $true }
+Save-Page 'cs2-video-open' { Show-GTCs2Tab } 2400
+$script:S.Cs2Tab = 'autoexec'; Save-Page 'cs2-autoexec' { Show-GTCs2 } 1400
+
+# One in the list, so the bars and the emitted block are in the picture.
+$script:S.Cs2Tab = 'crosshair'
+$script:S.Cs2Xh.Draft.Code = 'CSGO-Cn37R-YE7vo-pLCAL-aURmZ-z6zkG'
+[void](Set-GTCs2XhFromCode -Crosshair $script:S.Cs2Xh.Draft.C -Code $script:S.Cs2Xh.Draft.Code)
+$script:S.Cs2Xh.Draft.Name = 'long range'
+$script:S.Cs2Xh.Draft.Key = 'kp_end'
+if ($script:S.Cs2Xh.List.Count -eq 0) {
+    $seed = New-GTCs2Crosshair
+    [void](Set-GTCs2XhFromCode -Crosshair $seed -Code 'CSGO-ZrEjo-yASEP-OAdce-Sf44w-rhK5O')
+    [void]$script:S.Cs2Xh.List.Add(@{ Name = 'spray'; Key = 'mouse4'
+            Code = 'CSGO-ZrEjo-yASEP-OAdce-Sf44w-rhK5O'; C = $seed
+        })
+}
+Save-Page 'cs2-crosshair' { Show-GTCs2 } 1700
+$script:S.Cs2Tab = 'launch'; Save-Page 'cs2-launch' { Show-GTCs2 } 1500
 Write-Host "done -> $OutDir" -ForegroundColor Green

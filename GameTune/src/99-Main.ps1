@@ -31,26 +31,93 @@ function Initialize-GTGames {
         $script:S.ApexIcon = $g.Icon
     }
 
-    # CS2
-    $cs = @(Get-GTSteamApp -AppId '730' -ExeRelative 'game\bin\win64\cs2.exe' -Libraries $libs)
-    if ($cs.Count) {
+    # CS2. The library sweep is already paid for above, so it is handed in
+    # rather than run a second time.
+    $cs2 = Get-GTCs2 -Machine $Machine -SteamRoot $steam -Libraries $libs
+    $script:S.Cs2 = $cs2
+    if ($cs2) {
         $g = $script:GTGames | Where-Object { $_.Id -eq 'cs2' }
         $g.Found = $true
-        $g.Path = $cs[0].Exe
-        $g.Icon = Get-GTExeIcon -Path $cs[0].Exe
+        $g.Path = $cs2.Exe
+        $g.Icon = Get-GTExeIcon -Path $cs2.Exe
+        $script:S.Cs2Icon = $g.Icon
     }
 
     # Fortnite, through Epic
-    $fnRel = 'FortniteGame\Binaries\Win64\FortniteClient-Win64-Shipping.exe'
-    foreach ($e in (Get-GTEpicApps)) {
-        if ($e.DisplayName -notmatch 'Fortnite') { continue }
-        $exe = Join-Path $e.Root $fnRel
-        if (-not (Test-Path -LiteralPath $exe)) { continue }
+    $fort = Get-GTFortnite
+    $script:S.Fortnite = $fort
+    if ($fort) {
         $g = $script:GTGames | Where-Object { $_.Id -eq 'fortnite' }
         $g.Found = $true
-        $g.Path = $exe
-        $g.Icon = Get-GTExeIcon -Path $exe
-        break
+        $g.Path = $fort.Exe
+        $g.Icon = Get-GTExeIcon -Path $fort.Exe
+        $script:S.FortniteIcon = $g.Icon
+    }
+}
+
+function Initialize-GTFortniteState {
+    $fort = $script:S.Fortnite
+    $script:S.Fn = $null
+    if (-not $fort) { return }
+
+    $script:S.Fn = Get-GTFortniteState -Fortnite $fort
+    # Snapshot of what was on disk when the app opened, so a revert has
+    # something to compare against.
+    if ($script:S.Fn) { $script:S.FnText0 = $script:S.Fn.Text }
+}
+
+function Initialize-GTCs2State {
+    $cs2 = $script:S.Cs2
+    $script:S.Cs2Video = $null
+    $script:S.Cs2Boot = $null
+    $script:S.Cs2CfgText = ''
+    $script:S.Cs2CfgText0 = ''
+    $script:S.Cs2Launch = $null
+    $script:S.Cs2LaunchUser = $null
+    if (-not $cs2) { return }
+
+    $script:S.Cs2Video = Get-GTCs2VideoState -Cs2 $cs2
+
+    <#
+        boot.vcfg carries the CPU cores usage preference. It is the same
+        KeyValues shape as cs2_video.txt with a different root, so the same
+        engine reads it. $null when CS2 has never written one, which is how
+        the page knows not to show a card for it.
+    #>
+    $script:S.Cs2Boot = $null
+    if ($cs2.BootPath -and (Test-Path -LiteralPath $cs2.BootPath -PathType Leaf)) {
+        $script:S.Cs2Boot = Read-GTVideoConfig -Path $cs2.BootPath
+    }
+
+    $script:S.Cs2CfgText = Read-GTText $cs2.AutoexecPath
+    if ($null -eq $script:S.Cs2CfgText) { $script:S.Cs2CfgText = '' }
+    # Snapshot of what was on disk when the app opened, so the editor can
+    # say whether it has unsaved edits and offer to discard them.
+    $script:S.Cs2CfgText0 = $script:S.Cs2CfgText
+
+    <#
+        The crosshair list is read back out of the autoexec rather than kept
+        somewhere of our own, so the page and the file can never disagree
+        about what is bound.
+    #>
+    $script:S.Cs2Xh = @{
+        Draft = @{ Name = ''; Key = ''; Code = ''; C = (New-GTCs2Crosshair) }
+        List  = (New-Object System.Collections.ArrayList)
+    }
+    foreach ($x in (Get-GTCs2XhFromCfg $script:S.Cs2CfgText)) { [void]$script:S.Cs2Xh.List.Add($x) }
+
+    <#
+        Launch options, for the renderer card and for the fps_max warning.
+        $null means Steam has no block for CS2 yet, which is a different
+        thing from a block with nothing in it.
+    #>
+    if ($cs2.Users -and $cs2.Users.Count) {
+        $u = Get-GTSteamUserForApp -Users @($cs2.Users) -AppId $script:GTCs2AppId
+        if ($u) {
+            $script:S.Cs2LaunchUser = $u
+            $t = Read-GTText $u.LocalConfig
+            if ($t) { $script:S.Cs2Launch = Get-GTSteamLaunchOptions -Text $t -AppId $script:GTCs2AppId }
+        }
     }
 }
 
@@ -162,8 +229,15 @@ function Start-GameTune {
             $n = Restore-GTAll
             if ($n -gt 0) {
                 Initialize-GTApexState
+                Initialize-GTFortniteState
+                Initialize-GTCs2State
                 Set-GTStatus "Reverted $n file$(if($n -ne 1){'s'}) from backup." good
-                if ($script:S.Page -eq 'apex') { Show-GTApexTab } else { Show-GTGames }
+                switch ($script:S.Page) {
+                    'apex' { Show-GTApexTab }
+                    'fortnite' { Show-GTFortnitePage }
+                    'cs2' { Show-GTCs2Tab }
+                    default { Show-GTGames }
+                }
             }
             Update-GTRevertButton
         })
@@ -174,6 +248,8 @@ function Start-GameTune {
     $script:GT.Machine = $script:S.Machine
     Initialize-GTGames -Machine $script:S.Machine
     Initialize-GTApexState
+    Initialize-GTFortniteState
+    Initialize-GTCs2State
 
     $script:S.Ready = $true
     Show-GTGames

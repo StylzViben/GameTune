@@ -12,10 +12,10 @@ $script:GTGames = @(
     @{ Id = 'apex'; Name = 'Apex Legends'; Mapped = $true
         Exe = 'r5apex_dx12.exe'
     }
-    @{ Id = 'fortnite'; Name = 'Fortnite'; Mapped = $false
+    @{ Id = 'fortnite'; Name = 'Fortnite'; Mapped = $true
         Exe = 'FortniteClient-Win64-Shipping.exe'
     }
-    @{ Id = 'cs2'; Name = 'Counter-Strike 2'; Mapped = $false
+    @{ Id = 'cs2'; Name = 'Counter-Strike 2'; Mapped = $true
         Exe = 'cs2.exe'
     }
 )
@@ -88,15 +88,15 @@ function New-GTGameCard {
     $n.FontSize = 15
     [void]$sp.Children.Add($n)
 
+    # Only when there is something to say. A card that opens needs no line
+    # under it announcing that it opens.
     $status = if (-not $Game.Found) { 'Not installed' }
     elseif (-not $Game.Mapped) { 'Not mapped yet' }
-    else { 'Ready' }
-    $col = if (-not $Game.Found) { $script:GTC.Dim }
-    elseif (-not $Game.Mapped) { $script:GTC.Sub }
-    else { $script:GTC.Good }
-
-    $s = New-GTText $status 'Desc' $col
-    [void]$sp.Children.Add($s)
+    else { $null }
+    if ($status) {
+        $col = if (-not $Game.Found) { $script:GTC.Dim } else { $script:GTC.Sub }
+        [void]$sp.Children.Add((New-GTText $status 'Desc' $col))
+    }
 
     $b.Child = $sp
 
@@ -118,7 +118,11 @@ function New-GTGameCard {
                 Set-GTStatus "$($g.Name) has no tweaks mapped yet." info
                 return
             }
-            Show-GTApex
+            switch ($g.Id) {
+                'apex' { Show-GTApex }
+                'fortnite' { Show-GTFortnite }
+                'cs2' { Show-GTCs2 }
+            }
         }.GetNewClosure())
 
     return $b
@@ -1649,3 +1653,2242 @@ function Complete-GTApexUpdateCheck {
     Set-GTStatus "Config $($Result.Tag) is available." warn
     if ($script:S.Page -eq 'apex' -and $script:S.Tab -eq 'autoexec') { Show-GTApexTab }
 }
+
+# ========================================================== fortnite page ==
+<#
+    One surface, so no tab strip. Fortnite has no console and no autoexec;
+    GameUserSettings.ini carries everything, and the layout follows the Apex
+    video tab: Display and GPU primaries, the lock and optimize pair under
+    Preset, then Fine tuning as collapsible groups.
+#>
+
+function Test-GTFortniteWritable {
+    <# Blocks writes while the game is running; it would lose them on exit. #>
+    if (Test-GTFortniteRunning) {
+        Set-GTStatus 'Fortnite is running. Close it before changing settings.' warn
+        return $false
+    }
+    return $true
+}
+
+function Save-GTFortnite {
+    <# Writes the config, stepping around a read-only lock we may have set. #>
+    $fs = $script:S.Fn
+    Invoke-GTSafe {
+        $wasRo = Test-GTReadOnly -Path $fs.Path
+        if ($wasRo) { [void](Set-GTReadOnly -Path $fs.Path -ReadOnly $false) }
+        Save-GTFileWithBackup -Key 'fortnite.gus' -Path $fs.Path -Text $script:S.Fn.Text
+        if ($wasRo) { [void](Set-GTReadOnly -Path $fs.Path -ReadOnly $true) }
+    } 'GameUserSettings.ini saved.'
+}
+
+function Set-GTFortniteKey {
+    param([string]$Key, [string]$Value)
+    if (-not (Test-GTFortniteWritable)) { return }
+
+    $before = $script:S.Fn.Text
+    $after = Set-GTFnValue -Text $before -Key $Key -Value $Value
+    if ($after -ceq $before) {
+        Set-GTStatus "GameUserSettings.ini has no key $Key on this PC." warn
+        return
+    }
+    $script:S.Fn.Text = $after
+    Save-GTFortnite
+    $script:S.Fn.Differs = Get-GTFortnitePresetDiff -Text $after
+    Request-GTFortniteRefresh
+}
+
+function Get-GTFnWholePart {
+    <# The digits left of the decimal point, which is all the UI edits. #>
+    param([AllowEmptyString()][string]$Value)
+    if ($Value -match '^\s*(-?\d+)') { return $matches[1] }
+    return $Value
+}
+
+function Set-GTFortniteFpsCap {
+    <#
+        Only the whole number is ours to change. Fortnite writes this key
+        with a fractional part, so that part is carried over untouched
+        rather than rewritten to something of our own choosing.
+    #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Entered)
+
+    $whole = Get-GTFnWholePart $Entered
+    if ($whole -notmatch '^-?\d+$') { return }
+
+    $current = [string](Get-GTFnValue -Text $script:S.Fn.Text -Key 'FrameRateLimit')
+    $fraction = ''
+    if ($current -match '(\.\d+)\s*$') { $fraction = $matches[1] }
+
+    Set-GTFortniteKey 'FrameRateLimit' ($whole + $fraction)
+}
+
+function Set-GTFortnitePerfMode {
+    <#
+        Performance mode is es31, Fortnite's own low spec renderer. It runs
+        on top of a DirectX backend rather than replacing the choice: on its
+        own it falls back to DX12, and only the launch argument makes it
+        DX11 performance mode. So this writes the key and leaves the
+        DirectX version card to say which backend is used.
+
+        Turning it off has to land on something, so it falls back to
+        whichever version the launch argument says was last chosen.
+    #>
+    param([Parameter(Mandatory)][bool]$On)
+
+    if ($On) {
+        Set-GTFortniteKey 'PreferredFeatureLevel' 'es31'
+        return
+    }
+    $level = if (Test-GTFnDx11 -Fortnite $script:S.Fortnite) { 'SM5' } else { 'SM6' }
+    Set-GTFortniteKey 'PreferredFeatureLevel' $level
+}
+
+function Set-GTFortniteDxFlag {
+    <#
+        Adds or removes the launcher argument. Epic rewrites its config when
+        it closes, so a change made while it is open would be thrown away;
+        say that instead of writing and letting it vanish.
+    #>
+    param([Parameter(Mandatory)][bool]$On)
+
+    if (Test-GTEpicRunning) {
+        Set-GTStatus "Config set. Close the Epic Games Launcher to update $($script:GTFnDx11Flag) too." warn
+        return
+    }
+    Invoke-GTSafe {
+        [void](Set-GTFnDx11 -Fortnite $script:S.Fortnite -On $On)
+    } $(if ($On) { "$($script:GTFnDx11Flag) added." } else { "$($script:GTFnDx11Flag) removed." })
+}
+
+function Set-GTFortniteDxVersion {
+    <#
+        Writes the config key and keeps the launch argument in step with it.
+        The argument beats the key, so leaving it behind would silently undo
+        the choice made here.
+    #>
+    param([Parameter(Mandatory)][ValidateSet('SM5', 'SM6')][string]$Level)
+
+    if (-not (Test-GTFortniteWritable)) { return }
+
+    # While performance mode is on the key has to stay es31, so the launch
+    # argument is the only thing that decides the backend. Overwriting the
+    # key here would silently switch performance mode off.
+    $perfOn = ((Get-GTFnValue -Text $script:S.Fn.Text -Key 'PreferredFeatureLevel') -eq 'es31')
+    if (-not $perfOn) { Set-GTFortniteKey 'PreferredFeatureLevel' $Level }
+    Set-GTFortniteDxFlag -On ($Level -eq 'SM5')
+
+    # Redraw explicitly. In performance mode the branch above does not run,
+    # so nothing else would refresh the page and the card would keep showing
+    # the old launch argument state after it had already changed on disk.
+    Request-GTFortniteRefresh
+}
+
+function Request-GTFortniteRefresh {
+    <#
+        Redraws after the current event finishes. A dropdown that rebuilt the
+        page from inside its own SelectionChanged would be destroying the
+        control mid-event while its popup is still closing.
+    #>
+    $script:U.Win.Dispatcher.BeginInvoke(
+        [System.Windows.Threading.DispatcherPriority]::Background,
+        [action] { Show-GTFortnitePage }) | Out-Null
+}
+
+function Show-GTFortnite {
+    $script:S.Page = 'fortnite'
+    $fn = $script:S.Fortnite
+    Set-GTHeader -Title 'Fortnite' -Sub (Get-GTRealPath $fn.Exe) -Icon $script:S.FortniteIcon -Back $true
+    $script:U.TabBar.Visibility = 'Collapsed'
+    $script:S.LastTab = 'fortnite'
+    Show-GTFortnitePage
+}
+
+function Show-GTFortnitePage {
+    <# Scroll survives a redraw, the same reason Show-GTApexTab preserves it. #>
+    $script:S.PendingScroll = $script:U.PageScroll.VerticalOffset
+
+    Clear-GTPage
+    Clear-GTStatus
+    Add-GTFortniteCards
+
+    $script:U.PageScroll.Dispatcher.BeginInvoke(
+        [System.Windows.Threading.DispatcherPriority]::Loaded,
+        [action] { $script:U.PageScroll.ScrollToVerticalOffset([double]$script:S.PendingScroll) }) | Out-Null
+}
+
+function New-GTFnControl {
+    <# The right hand control for one key, from its meta. #>
+    param([Parameter(Mandatory)][string]$Key)
+
+    $meta = $script:GTFnMeta[$Key]
+    $cur = [string](Get-GTFnValue -Text $script:S.Fn.Text -Key $Key)
+    $vkey = $Key
+
+    if ($meta -and $meta.ContainsKey('Opts') -and $meta.Opts) {
+        $opts = @()
+        foreach ($o in $meta.Opts) { $opts += @{ V = $o.V; L = $o.L } }
+        # A value the game wrote that is not in our list still has to be
+        # selectable, or opening the dropdown would silently change it.
+        if (-not ($meta.Opts | Where-Object { $_.V -eq $cur })) { $opts += @{ V = $cur; L = $cur } }
+        return (New-GTDropdown -Options $opts -Selected $cur -OnChange {
+                param($v) Set-GTFortniteKey $vkey $v
+            }.GetNewClosure())
+    }
+    return (New-GTField -Value $cur -Width 190 -OnCommit {
+            param($v) Set-GTFortniteKey $vkey $v
+        }.GetNewClosure())
+}
+
+function Add-GTFortniteCards {
+    $fn = $script:S.Fortnite
+    $fs = $script:S.Fn
+
+    if (-not $fs) {
+        Add-GTPage (New-GTCard -Title 'GameUserSettings.ini not found' `
+                -Desc 'Launch Fortnite once so it writes its config, then reopen GameTune.')
+        Set-GTStatus 'No GameUserSettings.ini yet.' warn
+        return
+    }
+
+    $txt = $fs.Text
+
+    # --- Display ---------------------------------------------------------
+    Add-GTPage (New-GTSection 'Display')
+
+    $resPanel = New-Object System.Windows.Controls.StackPanel
+    $resPanel.Orientation = 'Horizontal'
+    $resPanel.HorizontalAlignment = 'Right'
+    $rw = New-GTField -Value (Get-GTFnValue -Text $txt -Key 'ResolutionSizeX') -Width 90 -OnCommit {
+        param($v) Set-GTFortniteKey 'ResolutionSizeX' $v
+    }
+    $rx = New-GTText 'x' 'Desc'
+    $rx.Margin = '8,0,8,0'
+    $rx.VerticalAlignment = 'Center'
+    $rh = New-GTField -Value (Get-GTFnValue -Text $txt -Key 'ResolutionSizeY') -Width 90 -OnCommit {
+        param($v) Set-GTFortniteKey 'ResolutionSizeY' $v
+    }
+    [void]$resPanel.Children.Add($rw)
+    [void]$resPanel.Children.Add($rx)
+    [void]$resPanel.Children.Add($rh)
+
+    $lastW = Get-GTFnValue -Text $txt -Key 'LastUserConfirmedResolutionSizeX'
+    $lastH = Get-GTFnValue -Text $txt -Key 'LastUserConfirmedResolutionSizeY'
+    $resHint = 'ResolutionSizeX'
+    if ($lastW -and $lastH) { $resHint += $script:GTSep + "last confirmed ${lastW}x${lastH}" }
+    Add-GTPage (New-GTCard -Title 'Resolution' -Hint $resHint -Control $resPanel)
+
+    $modeOpts = @()
+    foreach ($o in $script:GTFnMeta['FullscreenMode'].Opts) { $modeOpts += @{ V = $o.V; L = $o.L } }
+    Add-GTPage (New-GTCard -Title 'Display mode' `
+            -Hint ('FullscreenMode' + $script:GTSep + 'also writes PreferredFullscreenMode and LastConfirmedFullscreenMode') `
+            -Control (New-GTPills -Selected (Get-GTFnValue -Text $txt -Key 'FullscreenMode') -Options $modeOpts -OnChange {
+                param($v) Set-GTFortniteKey 'FullscreenMode' $v
+            }))
+
+    Add-GTPage (New-GTCard -Title 'Frame rate cap' -Hint 'FrameRateLimit' `
+            -Control (New-GTField -Value (Get-GTFnWholePart (Get-GTFnValue -Text $txt -Key 'FrameRateLimit')) -Width 130 -OnCommit {
+                param($v) Set-GTFortniteFpsCap -Entered $v
+            }) `
+            -Message (New-GTMessage 'Cap at your refresh rate, or 3 below it if you run G-Sync.' warn))
+
+    Add-GTPage (New-GTCard -Title 'Show frame rate' -Hint 'bShowFPS' `
+            -Control (New-GTSwitch -Checked ((Get-GTFnValue -Text $txt -Key 'bShowFPS') -eq 'True') -OnChange {
+                param($on) Set-GTFortniteKey 'bShowFPS' $(if ($on) { 'True' } else { 'False' })
+            }))
+
+    # --- GPU -------------------------------------------------------------
+    Add-GTPage (New-GTSection 'GPU')
+
+    $reflexOpts = @()
+    foreach ($o in $script:GTFnMeta['LatencyTweak2'].Opts) { $reflexOpts += @{ V = $o.V; L = $o.L } }
+    Add-GTPage (New-GTCard -Title 'NVIDIA Reflex' -Hint 'LatencyTweak2' `
+            -Desc ('On: reduces latency' + $script:GTSep + 'On + Boost: improves a GPU bottleneck') `
+            -Control (New-GTPills -Selected (Get-GTFnValue -Text $txt -Key 'LatencyTweak2') -Options $reflexOpts -OnChange {
+                param($v) Set-GTFortniteKey 'LatencyTweak2' $v
+            }))
+
+    <#
+        Performance mode and the DirectX version are two separate choices
+        that share one key. es31 is Fortnite's own low spec renderer;
+        SM5 and SM6 are DX11 and DX12. Splitting them into two controls
+        keeps "Performance mode" meaning what it means in the game.
+    #>
+    $level = [string](Get-GTFnValue -Text $txt -Key 'PreferredFeatureLevel')
+    $perfOn = ($level -eq 'es31')
+    $dxFlag = Test-GTFnDx11 -Fortnite $fn
+    # While performance mode is on the key cannot also say SM5 or SM6, so
+    # the launch argument is what remembers which version was picked.
+    $dxSel = if ($perfOn) { if ($dxFlag) { 'SM5' } else { 'SM6' } }
+    elseif ($level -eq 'SM5') { 'SM5' } else { 'SM6' }
+
+    Add-GTPage (New-GTCard -Title 'Performance mode' `
+            -Hint ('PreferredFeatureLevel=es31' + $script:GTSep + 'pick the backend below') `
+            -Control (New-GTSwitch -Checked $perfOn -OnChange {
+                param($on) Set-GTFortnitePerfMode -On $on
+            }))
+
+    $dxOpts = @(@{ V = 'SM5'; L = 'DirectX 11' }, @{ V = 'SM6'; L = 'DirectX 12' })
+    # Only DX11 performance mode is worth calling out: it is the one that
+    # needs a launch argument rather than the config key alone. DX12 is what
+    # performance mode does on its own, so it needs no explaining.
+    $dxMsg = $null
+    if ($perfOn -and $dxFlag) {
+        $dxMsg = New-GTMessage ('DirectX 11 performance mode is active. ' +
+            $script:GTFnDx11Flag + ' is set in the Epic Games Launcher.') good
+    }
+    # The launch argument only exists on the DirectX 11 side, so it is only
+    # named there. DirectX 12 is the config key on its own.
+    $dxHint = if ($dxSel -eq 'SM5') { $script:GTFnDx11Flag + $script:GTSep + 'Epic Games Launcher launch arguments' }
+    else { 'PreferredFeatureLevel' }
+    Add-GTPage (New-GTCard -Title 'DirectX version' -Message $dxMsg `
+            -Desc 'DirectX 12 gives higher average frame rates. DirectX 11 gives better 1% lows.' `
+            -Hint $dxHint `
+            -Control (New-GTPills -Selected $dxSel -Options $dxOpts -OnChange {
+                param($v) Set-GTFortniteDxVersion -Level $v
+            }))
+
+    # --- Preset ----------------------------------------------------------
+    Add-GTPage (New-GTSection 'Preset')
+
+    $lockSwitch = New-GTSwitch -Checked $fs.ReadOnly -OnChange {
+        param($on)
+        Invoke-GTSafe {
+            [void](Set-GTReadOnly -Path $script:S.Fn.Path -ReadOnly $on)
+            $script:S.Fn.ReadOnly = $on
+        } $(if ($on) { 'GameUserSettings.ini locked read-only.' } else { 'GameUserSettings.ini unlocked.' })
+        Request-GTFortniteRefresh
+    }
+    Add-GTPage (New-GTCard -Title 'Lock GameUserSettings.ini' -Control $lockSwitch `
+            -Desc 'Fortnite rewrites this file every time it exits. Locking it makes the settings stick.' `
+            -Message (New-GTMessage 'While locked the in-game menu cannot save video settings or other miscellaneous settings.' warn))
+
+    $applyBtn = New-GTButton -Text 'Optimize GameUserSettings.ini' -Style 'Accent' -OnClick {
+        if (-not (Test-GTFortniteWritable)) { return }
+        $res = Set-GTFortnitePreset -Text $script:S.Fn.Text
+        if ($res.Count -eq 0) {
+            Set-GTStatus 'Already matches the preset.' good
+            return
+        }
+        $script:S.Fn.Text = $res.Text
+        Save-GTFortnite
+        $script:S.Fn.Differs = Get-GTFortnitePresetDiff -Text $res.Text
+        Set-GTStatus "$($res.Count) setting$(if($res.Count -ne 1){'s'}) changed in GameUserSettings.ini." good
+        Show-GTFortnitePage
+    }
+    $differs = Get-GTFortnitePresetDiff -Text $txt
+    $presetMsg = if ($differs -gt 0) {
+        New-GTMessage "$differs setting$(if($differs -ne 1){'s differ'}else{' differs'}) from the preset." warn
+    } else {
+        New-GTMessage 'Matches the preset.' good
+    }
+    Add-GTPage (New-GTCard -Title 'Optimize GameUserSettings.ini' -Control $applyBtn -Message $presetMsg `
+            -Hint 'Resolution, display mode and the frame rate cap are left as you set them.')
+
+    # --- Fine tuning -----------------------------------------------------
+    Add-GTPage (New-GTSection 'Fine tuning')
+    if (-not $script:S.FnOpen) { $script:S.FnOpen = @{} }
+
+    foreach ($grp in $script:GTFnGroups) {
+        $gname = $grp.Name
+        $present = @($grp.Keys | Where-Object { $null -ne (Get-GTFnValue -Text $txt -Key $_) })
+        if ($present.Count -eq 0) { continue }
+
+        $isOpen = [bool]$script:S.FnOpen[$gname]
+        $openMap = $script:S.FnOpen
+        Add-GTPage (New-GTGroupHeader -Text $gname -Note "$($present.Count) settings" -Open $isOpen -OnClick {
+                $openMap[$gname] = -not $openMap[$gname]
+                Show-GTFortnitePage
+            }.GetNewClosure())
+
+        if (-not $isOpen) { continue }
+
+        foreach ($k in $present) {
+            $meta = $script:GTFnMeta[$k]
+            $hint = '[' + (Get-GTFnSection $k) + ']' + $script:GTSep + $k
+            Add-GTPage (New-GTCard -Title $meta.L -Desc $meta.D -Hint $hint `
+                    -Control (New-GTFnControl -Key $k))
+        }
+    }
+
+    if (Test-GTFortniteRunning) {
+        Set-GTStatus 'Fortnite is running. Close it before changing settings.' warn
+    }
+}
+
+# ------------------------------------------------------------- cs2 page --
+<#
+    Three tabs, because CS2 has a console and a hand-written cfg. That is
+    the same thing that put Apex on four.
+
+        Video settings      cs2_video.txt, through 05-VideoConfig.ps1
+        Autoexec            game\csgo\cfg\autoexec.cfg, through 04-Cfg.ps1
+        Crosshair workshop  crosshairs, written into that same autoexec
+
+    Unlike Apex there is no mirroring between the two files. Apex's autoexec
+    re-runs every videoconfig value at load, so a change there has to be
+    carried across or it does nothing. CS2's video keys are the video
+    panel's own storage and are not known to be settable from the console at
+    runtime, so the lock switch is the mechanism, not a cfg copy.
+#>
+
+function Test-GTCs2Writable {
+    <# Blocks writes while the game is running; it would lose them on exit. #>
+    if (Test-GTCs2Running) {
+        Set-GTStatus 'CS2 is running. Close it before changing settings.' warn
+        return $false
+    }
+    return $true
+}
+
+# --- writes ---------------------------------------------------------------
+function Save-GTCs2Video {
+    <# Writes the config, stepping around a read-only lock we may have set. #>
+    $vs = $script:S.Cs2Video
+    $text = ConvertTo-GTVideoConfig $vs.Table $vs.Shape
+    Invoke-GTSafe {
+        $wasRo = Test-GTReadOnly -Path $vs.Path
+        if ($wasRo) { [void](Set-GTReadOnly -Path $vs.Path -ReadOnly $false) }
+        Save-GTFileWithBackup -Key 'cs2.video' -Path $vs.Path -Text $text
+        if ($wasRo) { [void](Set-GTReadOnly -Path $vs.Path -ReadOnly $true) }
+        $script:S.Cs2Video.Text = $text
+    } 'cs2_video.txt saved.'
+}
+
+function Save-GTCs2Boot {
+    <# boot.vcfg, the CPU cores usage preference. Same engine as the video config. #>
+    $b = $script:S.Cs2Boot
+    $text = ConvertTo-GTVideoConfig $b.Table $b.Shape
+    Invoke-GTSafe {
+        Save-GTFileWithBackup -Key 'cs2.boot' -Path $b.Path -Text $text
+        $script:S.Cs2Boot.Text = $text
+    } 'boot.vcfg saved.'
+}
+
+function Set-GTCs2ThreadPool {
+    param([Parameter(Mandatory)][string]$Value)
+    if (-not (Test-GTCs2Writable)) { return }
+    if (-not $script:S.Cs2Boot) { return }
+    $script:S.Cs2Boot.Table[$script:GTCs2ThreadPoolKey] = $Value
+    Save-GTCs2Boot
+    Request-GTCs2Refresh
+}
+
+function Save-GTCs2Cfg {
+    Invoke-GTSafe {
+        Save-GTFileWithBackup -Key 'cs2.autoexec' -Path $script:S.Cs2.AutoexecPath -Text $script:S.Cs2CfgText
+        $script:S.Cs2CfgText0 = $script:S.Cs2CfgText
+    } 'autoexec.cfg saved.'
+}
+
+function Set-GTCs2VideoKey {
+    param([string]$Key, [string]$Value)
+    if (-not (Test-GTCs2Writable)) { return }
+    if (-not $script:S.Cs2Video.Table.Contains($Key)) {
+        Set-GTStatus "cs2_video.txt has no key $Key on this PC." warn
+        return
+    }
+    $script:S.Cs2Video.Table[$Key] = $Value
+    Save-GTCs2Video
+    $script:S.Cs2Video.Differs = Get-GTCs2PresetDiff -Table $script:S.Cs2Video.Table
+
+    # Turning Reflex off means the launch options need -noreflex, so that is
+    # carried across here rather than left for the player to remember.
+    if ($Key -eq 'setting.r_low_latency') { [void](Sync-GTCs2NoReflex) }
+
+    Request-GTCs2Refresh
+}
+
+function Set-GTCs2CfgKey {
+    param([string]$Key, [string]$Value, [string]$Section, [string]$Comment)
+    if (-not (Test-GTCs2Writable)) { return }
+    $script:S.Cs2CfgText = Set-GTCvar -Text $script:S.Cs2CfgText -Key $Key -Value $Value `
+        -AddUnder $Section -Comment $Comment
+    Save-GTCs2Cfg
+}
+
+function Set-GTCs2Aa {
+    <#
+        Anti-aliasing is one choice and two keys. Both are written in one
+        pass so the file is saved once and the pair can never disagree.
+    #>
+    param([Parameter(Mandatory)][string]$Choice)
+
+    if (-not (Test-GTCs2Writable)) { return }
+    $opt = $script:GTCs2AaOpts | Where-Object { $_.V -eq $Choice } | Select-Object -First 1
+    if (-not $opt) { return }
+
+    $t = $script:S.Cs2Video.Table
+    if ($t.Contains($script:GTCs2AaKey)) { $t[$script:GTCs2AaKey] = $opt.Msaa }
+    if ($t.Contains($script:GTCs2CmaaKey)) { $t[$script:GTCs2CmaaKey] = $opt.Cmaa }
+    Save-GTCs2Video
+    $script:S.Cs2Video.Differs = Get-GTCs2PresetDiff -Table $t
+    Request-GTCs2Refresh
+}
+
+function Save-GTCs2Launch {
+    <#
+        Writes one launch option flag into localconfig.vdf.
+
+        Steam has to be closed: it holds that file in memory and rewrites it
+        wholesale on exit, so a change made underneath it is undone the next
+        time it quits. Checked here rather than by disabling every switch,
+        so clicking one always gives an answer and closing Steam while this
+        page is open is picked up without a refresh.
+
+        Returns $true when the write happened. -Quiet suppresses the status
+        line for a sync the player did not ask for by hand.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Pattern,
+        [AllowEmptyString()][string]$Flag,
+        [bool]$On,
+        [string]$Success,
+        [switch]$Quiet
+    )
+
+    if ($null -eq $script:S.Cs2Launch) {
+        if (-not $Quiet) { Set-GTStatus 'Steam has no saved settings for CS2 yet. Launch it once from Steam first.' warn }
+        return $false
+    }
+    if (Test-GTSteamRunning) {
+        if (-not $Quiet) { Set-GTStatus 'Steam is open. Close it completely, then set this again.' warn }
+        return $false
+    }
+    $user = $script:S.Cs2LaunchUser
+    if (-not $user) {
+        if (-not $Quiet) { Set-GTStatus 'Steam has no saved settings for CS2 yet. Launch it once from Steam first.' warn }
+        return $false
+    }
+
+    $text = Read-GTText $user.LocalConfig
+    if (-not $text) {
+        if (-not $Quiet) { Set-GTStatus 'Could not read localconfig.vdf.' error }
+        return $false
+    }
+
+    $opts = Set-GTCs2LaunchToken -Options $script:S.Cs2Launch -Pattern $Pattern -Flag $Flag -On $On
+    if ($opts -ceq [string]$script:S.Cs2Launch) { return $true }
+
+    $new = Set-GTSteamLaunchOptions -Text $text -AppId $script:GTCs2AppId -Value $opts
+    if ($null -eq $new) {
+        if (-not $Quiet) { Set-GTStatus 'Could not find CS2 inside localconfig.vdf.' error }
+        return $false
+    }
+
+    $ok = Invoke-GTSafe {
+        Save-GTFileWithBackup -Key 'steam.localconfig' -Path $user.LocalConfig -Text $new
+    } $(if ($Quiet) { $null } else { $Success })
+    if ($ok) { $script:S.Cs2Launch = $opts }
+    return $ok
+}
+
+function Set-GTCs2LaunchFlag {
+    param([Parameter(Mandatory)][string]$Id, [bool]$On)
+
+    $opt = $script:GTCs2Launch | Where-Object { $_.Id -eq $Id } | Select-Object -First 1
+    if (-not $opt) { return }
+    [void](Save-GTCs2Launch -Pattern $opt.Rx -Flag $opt.Flag -On $On `
+            -Success $("$($opt.Flag) " + $(if ($On) { 'added to' } else { 'removed from' }) + ' the Steam launch options.'))
+    Request-GTCs2Refresh
+}
+
+function Set-GTCs2Renderer {
+    <# The renderer is the -vulkan launch option, not anything on disk. #>
+    param([Parameter(Mandatory)][string]$Choice)
+
+    [void](Save-GTCs2Launch -Pattern $script:GTCs2VulkanRx -Flag $script:GTCs2VulkanFlag `
+            -On ($Choice -eq 'vk') `
+            -Success $(if ($Choice -eq 'vk') { 'Vulkan set in Steam launch options.' } else { 'DirectX 11 set in Steam launch options.' }))
+    Request-GTCs2Refresh
+}
+
+function Sync-GTCs2NoReflex {
+    <#
+        -noreflex belongs in the launch options exactly when Reflex is off in
+        cs2_video.txt, so it follows that card instead of being a second
+        switch that can disagree with it.
+
+        Quiet, because this rides along with a change the player made on the
+        other tab. When Steam is open the write cannot happen and the Launch
+        options tab says so rather than this one interrupting.
+    #>
+    $off = ([string]$script:S.Cs2Video.Table['setting.r_low_latency'] -eq '0')
+    return (Save-GTCs2Launch -Pattern $script:GTCs2NoReflex.Rx -Flag $script:GTCs2NoReflex.Flag -On $off -Quiet)
+}
+
+function Test-GTCs2NoReflexInStep {
+    <# Whether the launch options currently agree with the Reflex card. #>
+    if ($null -eq $script:S.Cs2Launch -or -not $script:S.Cs2Video) { return $true }
+    $off = ([string]$script:S.Cs2Video.Table['setting.r_low_latency'] -eq '0')
+    return ((Test-GTCs2LaunchFlag -Options $script:S.Cs2Launch -Pattern $script:GTCs2NoReflex.Rx) -eq $off)
+}
+
+function Request-GTCs2Refresh {
+    <#
+        Redraws the tab after the current event finishes. A dropdown that
+        rebuilt the page from inside its own SelectionChanged would be
+        destroying the control mid-event while its popup is still closing.
+    #>
+    $script:U.Win.Dispatcher.BeginInvoke(
+        [System.Windows.Threading.DispatcherPriority]::Background,
+        [action] { Show-GTCs2Tab }) | Out-Null
+}
+
+# --- shell ----------------------------------------------------------------
+function Show-GTCs2 {
+    $script:S.Page = 'cs2'
+    $cs2 = $script:S.Cs2
+    Set-GTHeader -Title 'Counter-Strike 2' -Sub (Get-GTRealPath $cs2.Exe) -Icon $script:S.Cs2Icon -Back $true
+
+    $script:U.TabBar.Children.Clear()
+    $script:U.TabBar.Visibility = 'Visible'
+    $tabs = @(
+        @{ Id = 'video'; L = 'Video settings' }
+        @{ Id = 'autoexec'; L = 'Autoexec' }
+        @{ Id = 'crosshair'; L = 'Crosshair workshop' }
+        @{ Id = 'launch'; L = 'Launch options' }
+    )
+    if (-not $script:S.Cs2Tab) { $script:S.Cs2Tab = 'video' }
+    # Apex reads this to decide whether to keep its scroll, so arriving from
+    # another game's page has to invalidate it.
+    $script:S.LastTab = 'cs2'
+
+    foreach ($t in $tabs) {
+        $rb = New-Object System.Windows.Controls.RadioButton
+        $rb.Style = $script:U.Win.FindResource('Tab')
+        $rb.GroupName = 'cs2tabs'
+        $rb.Content = $t.L
+        $rb.Tag = $t.Id
+        if ($t.Id -eq $script:S.Cs2Tab) { $rb.IsChecked = $true }
+        # No closure: this handler needs $script: scope and only reads the
+        # tab id off the sender, so it captures nothing.
+        $rb.Add_Checked({
+                param($sn, $e)
+                $script:S.Cs2Tab = $sn.Tag
+                Show-GTCs2Tab
+            })
+        [void]$script:U.TabBar.Children.Add($rb)
+    }
+
+    Show-GTCs2Tab
+}
+
+function Show-GTCs2Tab {
+    <#
+        Rebuilds the current tab. Scroll survives a redraw for the same
+        reason it does on Apex: almost every control redraws after it
+        writes, and jumping to the top each time would throw you back to
+        the start of the list. Only an actual tab change starts at the top.
+    #>
+    $sameTab = ($script:S.Cs2LastTab -eq $script:S.Cs2Tab)
+    $script:S.PendingScroll = if ($sameTab) { $script:U.PageScroll.VerticalOffset } else { 0.0 }
+
+    # A value panel is a Popup with its own window, so it does not go away
+    # with the controls under it. Shut it before the page is torn down.
+    Close-GTCs2XhPanels
+
+    Clear-GTPage
+    Clear-GTStatus
+    switch ($script:S.Cs2Tab) {
+        'autoexec' { Show-GTCs2Autoexec }
+        'crosshair' { Show-GTCs2Crosshair }
+        'launch' { Show-GTCs2Launch }
+        default { Show-GTCs2Video }
+    }
+    $script:S.Cs2LastTab = $script:S.Cs2Tab
+
+    $script:U.PageScroll.Dispatcher.BeginInvoke(
+        [System.Windows.Threading.DispatcherPriority]::Loaded,
+        [action] { $script:U.PageScroll.ScrollToVerticalOffset([double]$script:S.PendingScroll) }) | Out-Null
+}
+
+# --- tab 1: video ---------------------------------------------------------
+function New-GTCs2Control {
+    <# The right hand control for one video key, from its meta. #>
+    param([Parameter(Mandatory)][string]$Key)
+
+    $meta = $script:GTCs2VideoMeta[$Key]
+    $cur = [string]$script:S.Cs2Video.Table[$Key]
+    $vkey = $Key
+
+    if ($meta -and $meta.ContainsKey('Opts') -and $meta.Opts) {
+        $opts = @()
+        foreach ($o in $meta.Opts) {
+            $lbl = $o
+            if ($meta.ContainsKey('Names') -and $meta.Names -and $meta.Names.ContainsKey($o)) { $lbl = $meta.Names[$o] }
+            $opts += @{ V = $o; L = "$lbl" }
+        }
+        # A value the game wrote that is not in our list still has to be
+        # selectable, or opening the dropdown would silently change it.
+        if ($meta.Opts -notcontains $cur) { $opts += @{ V = $cur; L = "$cur" } }
+
+        return (New-GTDropdown -Options $opts -Selected $cur -OnChange {
+                param($v) Set-GTCs2VideoKey $vkey $v
+            }.GetNewClosure())
+    }
+    return (New-GTField -Value $cur -Width 130 -OnCommit {
+            param($v) Set-GTCs2VideoKey $vkey $v
+        }.GetNewClosure())
+}
+
+function Show-GTCs2Video {
+    $vs = $script:S.Cs2Video
+    $m = $script:S.Machine
+
+    if (-not $vs) {
+        Add-GTPage (New-GTCard -Title 'cs2_video.txt not found' `
+                -Desc 'Launch CS2 once so it writes its video config, then reopen GameTune.')
+        Set-GTStatus 'No cs2_video.txt yet.' warn
+        return
+    }
+
+    $t = $vs.Table
+
+    # --- Display ---------------------------------------------------------
+    Add-GTPage (New-GTSection 'Display')
+
+    $resPanel = New-Object System.Windows.Controls.StackPanel
+    $resPanel.Orientation = 'Horizontal'
+    $resPanel.HorizontalAlignment = 'Right'
+    $rw = New-GTField -Value $t['setting.defaultres'] -Width 90 -OnCommit {
+        param($v) Set-GTCs2VideoKey 'setting.defaultres' $v
+    }
+    $rx = New-GTText 'x' 'Desc'
+    $rx.Margin = '8,0,8,0'
+    $rx.VerticalAlignment = 'Center'
+    $rh = New-GTField -Value $t['setting.defaultresheight'] -Width 90 -OnCommit {
+        param($v) Set-GTCs2VideoKey 'setting.defaultresheight' $v
+    }
+    [void]$resPanel.Children.Add($rw)
+    [void]$resPanel.Children.Add($rx)
+    [void]$resPanel.Children.Add($rh)
+
+    # CS2 stores refresh rate as a fraction, which is how a 500 Hz panel and
+    # a 59.94 Hz one both come out exact.
+    $num = $t['setting.refreshrate_numerator']
+    $den = $t['setting.refreshrate_denominator']
+    $hz = 0
+    $resHint = 'setting.defaultres'
+    if ($num -and $den -and $den -ne '0') {
+        $hz = [int][math]::Round(([double]$num / [double]$den), 0)
+        $resHint += $script:GTSep + "game reports $hz Hz"
+    }
+    Add-GTPage (New-GTCard -Title 'Resolution' -Hint $resHint -Control $resPanel)
+
+    # Display mode is two keys. Fullscreen has no border either, so
+    # nowindowborder alone does not separate the three.
+    $mode = if ($t['setting.fullscreen'] -eq '1') { 'fs' }
+    elseif ($t['setting.nowindowborder'] -eq '1') { 'bl' } else { 'win' }
+    $modePills = New-GTPills -Selected $mode -Options @(
+        @{ V = 'fs'; L = 'Fullscreen' }, @{ V = 'bl'; L = 'Fullscreen windowed' }, @{ V = 'win'; L = 'Windowed' }
+    ) -OnChange {
+        param($v)
+        if (-not (Test-GTCs2Writable)) { return }
+        switch ($v) {
+            'fs' { $script:S.Cs2Video.Table['setting.fullscreen'] = '1'; $script:S.Cs2Video.Table['setting.nowindowborder'] = '1' }
+            'bl' { $script:S.Cs2Video.Table['setting.fullscreen'] = '0'; $script:S.Cs2Video.Table['setting.nowindowborder'] = '1' }
+            'win' { $script:S.Cs2Video.Table['setting.fullscreen'] = '0'; $script:S.Cs2Video.Table['setting.nowindowborder'] = '0' }
+        }
+        Save-GTCs2Video
+        Request-GTCs2Refresh
+    }
+    Add-GTPage (New-GTCard -Title 'Display mode' `
+            -Hint ('setting.fullscreen' + $script:GTSep + 'also writes setting.nowindowborder') `
+            -Control $modePills)
+
+    <#
+        The frame rate cap. Not a video key: fps_max, in autoexec.cfg.
+
+        No recommended default, in this game as in every other one here. The
+        driver panel is named because a cap set there holds under load and
+        an in-game one does not, and because a +fps_max in the launch options
+        runs after autoexec.cfg and wins, which is worth saying before
+        someone spends an evening on it.
+    #>
+    $panel = 'your GPU control panel'
+    if ($m.GpuVendor -and $script:GTCs2FpsPanel.ContainsKey($m.GpuVendor)) { $panel = $script:GTCs2FpsPanel[$m.GpuVendor] }
+
+    $capMsgs = New-Object System.Windows.Controls.StackPanel
+    $capWarn = if ($hz -gt 0) { "Cap at $hz to match your refresh rate, or $($hz - 3) if you run G-Sync." }
+    else { 'Cap at your refresh rate, or 3 below it if you run G-Sync.' }
+    [void]$capMsgs.Children.Add((New-GTMessage $capWarn warn))
+    $lo = [string]$script:S.Cs2Launch
+    $loFps = [regex]::Match($lo, '(?i)\+fps_max\s+\S+')
+    if ($loFps.Success) {
+        [void]$capMsgs.Children.Add((New-GTMessage (
+                    'Your Steam launch options set ' + $loFps.Value +
+                    ', which runs after autoexec.cfg and wins.') warn))
+    }
+
+    $capNow = Get-GTCvar -Text $script:S.Cs2CfgText -Key $script:GTCs2FpsKey
+    Add-GTPage (New-GTCard -Title 'Frame rate cap' `
+            -Desc "Cap in $panel instead. A driver cap holds under load." `
+            -Hint ($script:GTCs2FpsKey + $script:GTSep + 'lives in autoexec.cfg') `
+            -Message $capMsgs `
+            -Control (New-GTField -Value $capNow -Width 130 -OnCommit {
+                param($v)
+                $v = ([string]$v).Trim()
+                if ($v -and $v -notmatch '^\d+$') {
+                    Set-GTStatus 'A frame rate cap has to be a whole number. 0 means uncapped.' warn
+                    return
+                }
+                if (-not $v) { return }
+                Set-GTCs2CfgKey $script:GTCs2FpsKey $v 'FPS'
+                Request-GTCs2Refresh
+            }))
+
+    # --- GPU -------------------------------------------------------------
+    Add-GTPage (New-GTSection 'GPU')
+
+    $spec = Get-GTCs2Latency -Vendor $m.GpuVendor
+    $curLat = [string]$t['setting.r_low_latency']
+    $latOpts = @()
+    $latHints = @()
+    foreach ($o in $spec.Options) {
+        $latOpts += @{ V = $o.V; L = $o.L }
+        $latHints += ($o.L + ': ' + $o.H)
+    }
+    if (-not ($spec.Options | Where-Object { $_.V -eq $curLat })) { $latOpts += @{ V = $curLat; L = $curLat } }
+    Add-GTPage (New-GTCard -Title $spec.Label `
+            -Desc ($latHints -join $script:GTSep) `
+            -Hint ('setting.r_low_latency' + $script:GTSep + $m.GpuName) `
+            -Control (New-GTPills -Selected $curLat -Options $latOpts -OnChange {
+                param($v) Set-GTCs2VideoKey 'setting.r_low_latency' $v
+            }))
+
+    <#
+        Renderer. CS2 ships both backends and picks DirectX 11 unless the
+        launch options say otherwise, so this card writes localconfig.vdf.
+        $null means Steam has no block for CS2 yet, which is different from
+        a block with no launch options in it.
+    #>
+    $renderer = if ($lo -match [regex]::Escape($script:GTCs2VulkanFlag)) { 'vk' } else { 'dx11' }
+    $steamUp = Test-GTSteamRunning
+    $rendMsg = if ($null -eq $script:S.Cs2Launch) {
+        New-GTMessage 'Steam has no saved settings for CS2 yet. Launch it once from Steam first.' warn
+    } elseif ($steamUp) {
+        New-GTMessage 'Steam is open. Close it before changing this, or it will undo the change when it exits.' warn
+    } else {
+        $null
+    }
+    Add-GTPage (New-GTCard -Title 'Renderer' `
+            -Desc 'CS2 ships rendersystemdx11.dll and rendersystemvulkan.dll.' `
+            -Hint ($script:GTCs2VulkanFlag + $script:GTSep + 'Steam launch options') `
+            -Message $rendMsg `
+            -Control (New-GTPills -Selected $renderer -Enabled ($null -ne $script:S.Cs2Launch) -Options @(
+                @{ V = 'dx11'; L = 'DirectX 11' }, @{ V = 'vk'; L = 'Vulkan' }
+            ) -OnChange {
+                param($v) Set-GTCs2Renderer -Choice $v
+            }))
+
+    <#
+        --- CPU ---
+
+        Its own block rather than a line in GPU, because it is neither the
+        graphics card nor the same file. Only shown when CS2 has actually
+        written boot.vcfg; on a CPU with one kind of core the setting has
+        nothing to choose between, and the card says so instead of being
+        hidden, because the game still offers it.
+    #>
+    $boot = $script:S.Cs2Boot
+    if ($boot -and $boot.Table.Contains($script:GTCs2ThreadPoolKey)) {
+        Add-GTPage (New-GTSection 'CPU')
+
+        $tpOpts = @()
+        foreach ($o in $script:GTCs2ThreadPool) { $tpOpts += @{ V = $o.V; L = $o.L } }
+        $tpCur = [string]$boot.Table[$script:GTCs2ThreadPoolKey]
+        if (-not ($script:GTCs2ThreadPool | Where-Object { $_.V -eq $tpCur })) {
+            $tpOpts += @{ V = $tpCur; L = $tpCur }
+        }
+
+        $tpDesc = $null
+        $tpMsg = $null
+        if ($m.Hybrid) {
+            $tpDesc = "This PC reports $($m.PCores) performance cores and $($m.ECores) efficiency cores."
+            # The game's own info string says so, and it is the whole reason
+            # a value that looks applied can appear to do nothing.
+            $tpMsg = New-GTMessage 'Takes effect the next time CS2 starts.' info
+        } else {
+            $tpMsg = New-GTMessage 'This CPU reports one kind of core, so there is nothing here to choose between.' warn
+        }
+
+        Add-GTPage (New-GTCard -Title 'CPU cores usage preference' -Desc $tpDesc -Message $tpMsg `
+                -Hint ($script:GTCs2ThreadPoolKey + $script:GTSep + 'game\csgo\cfg\boot.vcfg') `
+                -Control (New-GTDropdown -Options $tpOpts -Selected $tpCur -Width 220 -Enabled $m.Hybrid -OnChange {
+                        param($v) Set-GTCs2ThreadPool -Value $v
+                    }))
+    }
+
+    # --- Preset ----------------------------------------------------------
+    Add-GTPage (New-GTSection 'Preset')
+
+    $lockSwitch = New-GTSwitch -Checked $vs.ReadOnly -OnChange {
+        param($on)
+        Invoke-GTSafe {
+            [void](Set-GTReadOnly -Path $script:S.Cs2Video.Path -ReadOnly $on)
+            $script:S.Cs2Video.ReadOnly = $on
+        } $(if ($on) { 'cs2_video.txt locked read-only.' } else { 'cs2_video.txt unlocked.' })
+        Request-GTCs2Refresh
+    }
+    Add-GTPage (New-GTCard -Title 'Lock cs2_video.txt' -Control $lockSwitch `
+            -Desc 'CS2 rewrites this file every time it exits. Locking it makes the settings stick.' `
+            -Message (New-GTMessage 'While locked the in-game video menu cannot save anything, including resolution and display mode.' warn))
+
+    $applyBtn = New-GTButton -Text 'Optimize cs2_video.txt' -Style 'Accent' -OnClick {
+        if (-not (Test-GTCs2Writable)) { return }
+        $n = Set-GTCs2Preset -Table $script:S.Cs2Video.Table
+        if ($n -eq 0) {
+            Set-GTStatus 'Already matches the preset.' good
+            return
+        }
+        Save-GTCs2Video
+        $script:S.Cs2Video.Differs = Get-GTCs2PresetDiff -Table $script:S.Cs2Video.Table
+        Set-GTStatus "$n setting$(if($n -ne 1){'s'}) changed in cs2_video.txt." good
+        Show-GTCs2Tab
+    }
+    # Recomputed per render: editing anything in Fine tuning changes it.
+    $differs = Get-GTCs2PresetDiff -Table $t
+    $presetMsg = if ($differs -gt 0) {
+        New-GTMessage "$differs setting$(if($differs -ne 1){'s differ'}else{' differs'}) from the preset." warn
+    } else {
+        New-GTMessage 'Matches the preset.' good
+    }
+    Add-GTPage (New-GTCard -Title 'Optimize cs2_video.txt' -Control $applyBtn -Message $presetMsg `
+            -Hint 'Resolution, refresh rate, display mode and monitor are left as you set them.')
+
+    # --- Fine tuning -----------------------------------------------------
+    Add-GTPage (New-GTSection 'Fine tuning')
+    if (-not $script:S.Cs2Open) { $script:S.Cs2Open = @{} }
+
+    foreach ($grp in $script:GTCs2VideoGroups) {
+        $gname = $grp.Name
+        $present = @($grp.Keys | Where-Object { $t.Contains($_) })
+        if ($present.Count -eq 0) { continue }
+
+        $isOpen = [bool]$script:S.Cs2Open[$gname]
+        $openMap = $script:S.Cs2Open
+        Add-GTPage (New-GTGroupHeader -Text $gname -Note "$($present.Count) settings" -Open $isOpen -OnClick {
+                $openMap[$gname] = -not $openMap[$gname]
+                Show-GTCs2Tab
+            }.GetNewClosure())
+
+        if (-not $isOpen) { continue }
+
+        foreach ($k in $present) {
+            $meta = $script:GTCs2VideoMeta[$k]
+
+            # Anti-aliasing is the one card that is not one key.
+            if ($k -eq $script:GTCs2AaKey) {
+                $aaOpts = @()
+                foreach ($o in $script:GTCs2AaOpts) { $aaOpts += @{ V = $o.V; L = $o.L } }
+                Add-GTPage (New-GTCard -Title $meta.L `
+                        -Hint ($script:GTCs2AaKey + $script:GTSep + 'also writes ' + $script:GTCs2CmaaKey) `
+                        -Control (New-GTDropdown -Options $aaOpts -Selected (Get-GTCs2Aa -Table $t) -OnChange {
+                            param($v) Set-GTCs2Aa -Choice $v
+                        }))
+                continue
+            }
+
+            Add-GTPage (New-GTCard -Title $meta.L -Desc $meta.D -Hint $k `
+                    -Control (New-GTCs2Control -Key $k))
+        }
+    }
+
+    if (Test-GTCs2Running) {
+        Set-GTStatus 'CS2 is running. Close it before changing settings.' warn
+    }
+}
+
+# --- tab 2: autoexec ------------------------------------------------------
+function Show-GTCs2Autoexec {
+    $cs2 = $script:S.Cs2
+
+    $installed = Test-Path -LiteralPath $cs2.AutoexecPath
+    $dirty = ($script:S.Cs2CfgText -cne $script:S.Cs2CfgText0)
+    $lineCount = ($script:S.Cs2CfgText -split "\r?\n").Count
+    $cvarCount = (Get-GTCvarAll $script:S.Cs2CfgText).Count
+
+    $chips = @()
+    $chips += (New-GTChip $(if ($installed) { 'Installed' } else { 'Not installed' }) $(if ($installed) { 'on' } else { 'ghost' }))
+    if ($dirty) { $chips += (New-GTChip 'Unsaved' 'pend') }
+
+    $discardBtn = New-GTButton -Text 'Discard edits' -Enabled $dirty -OnClick {
+        $script:S.Cs2CfgText = $script:S.Cs2CfgText0
+        Show-GTCs2Tab
+        Set-GTStatus 'Edits discarded.' info
+    }
+    $saveBtn = New-GTButton -Text $(if ($installed) { 'Save' } else { 'Write to cfg folder' }) -Style 'Accent' -OnClick {
+        if (-not (Test-GTCs2Writable)) { return }
+        Save-GTCs2Cfg
+        Show-GTCs2Tab
+    }
+
+    <#
+        CS2 runs autoexec.cfg at startup without a +exec in the launch
+        options. Proved rather than assumed: values that only this file sets
+        turn up in the game-written machine and user convars.
+    #>
+    Add-GTPage (New-GTSection 'Config')
+    Add-GTPage (New-GTCard -Title 'autoexec.cfg' -Chips $chips `
+            -Desc "$cvarCount settings$($script:GTSep)$lineCount lines. Saving backs up the existing file first." `
+            -Hint (Get-GTRealPath $cs2.AutoexecPath) `
+            -Control (New-GTRow @($discardBtn, $saveBtn)))
+
+    Add-GTPage (New-GTSection 'Editor')
+    Add-GTPage (New-GTCs2Workbench)
+}
+
+function New-GTCs2Workbench {
+    <#
+        The editor pane and the library beside it, the same shape the Apex
+        tab uses. The text is authoritative: clicking a value in the library
+        rewrites that one line, so hand-written comments and ordering are
+        never disturbed.
+    #>
+    $grid = New-Object System.Windows.Controls.Grid
+    $cEd = New-Object System.Windows.Controls.ColumnDefinition
+    $cEd.Width = New-Object System.Windows.GridLength(1, 'Star')
+    $cLib = New-Object System.Windows.Controls.ColumnDefinition
+    $cLib.Width = New-Object System.Windows.GridLength(340)
+    [void]$grid.ColumnDefinitions.Add($cEd)
+    [void]$grid.ColumnDefinitions.Add($cLib)
+
+    # ---- editor with a line-number gutter ----
+    $edBorder = New-Object System.Windows.Controls.Border
+    $edBorder.Background = Get-GTBrush $script:GTC.Field
+    $edBorder.BorderBrush = Get-GTBrush $script:GTC.Border
+    $edBorder.BorderThickness = New-Object System.Windows.Thickness(1)
+    $edBorder.CornerRadius = New-Object System.Windows.CornerRadius(8)
+    $edBorder.Margin = New-Object System.Windows.Thickness(0, 0, 12, 0)
+
+    $edGrid = New-Object System.Windows.Controls.Grid
+    $gc = New-Object System.Windows.Controls.ColumnDefinition
+    $gc.Width = 'Auto'
+    $tc = New-Object System.Windows.Controls.ColumnDefinition
+    $tc.Width = New-Object System.Windows.GridLength(1, 'Star')
+    [void]$edGrid.ColumnDefinitions.Add($gc)
+    [void]$edGrid.ColumnDefinitions.Add($tc)
+
+    $lines = $script:S.Cs2CfgText -split "\r?\n"
+    $gut = New-Object System.Windows.Controls.TextBlock
+    $gut.Text = (1..([Math]::Max(1, $lines.Count)) -join "`n")
+    $gut.FontFamily = New-Object System.Windows.Media.FontFamily('Consolas')
+    $gut.FontSize = 12
+    $gut.LineHeight = 16
+    $gut.LineStackingStrategy = 'BlockLineHeight'
+    $gut.Foreground = Get-GTBrush '#FF4A4A4A'
+    $gut.TextAlignment = 'Right'
+    $gut.Margin = New-Object System.Windows.Thickness(12, 12, 10, 12)
+    [System.Windows.Controls.Grid]::SetColumn($gut, 0)
+    [void]$edGrid.Children.Add($gut)
+
+    # No internal scrollbar: the box grows to fit so the page scrolls both
+    # the gutter and the text together and the numbers stay in step.
+    $ed = New-Object System.Windows.Controls.TextBox
+    $ed.Text = $script:S.Cs2CfgText
+    $ed.AcceptsReturn = $true
+    $ed.AcceptsTab = $true
+    $ed.TextWrapping = 'NoWrap'
+    $ed.FontFamily = New-Object System.Windows.Media.FontFamily('Consolas')
+    $ed.FontSize = 12
+    $ed.Background = New-Object System.Windows.Media.SolidColorBrush([System.Windows.Media.Colors]::Transparent)
+    $ed.Foreground = Get-GTBrush $script:GTC.Text
+    $ed.CaretBrush = Get-GTBrush $script:GTC.Accent
+    $ed.SelectionBrush = Get-GTBrush $script:GTC.Accent
+    $ed.BorderThickness = New-Object System.Windows.Thickness(0)
+    $ed.Padding = New-Object System.Windows.Thickness(0, 12, 12, 12)
+    $ed.VerticalScrollBarVisibility = 'Disabled'
+    $ed.HorizontalScrollBarVisibility = 'Auto'
+    $ed.SetValue([System.Windows.Controls.TextBlock]::LineHeightProperty, [double]16)
+    $ed.SetValue([System.Windows.Controls.TextBlock]::LineStackingStrategyProperty, [System.Windows.LineStackingStrategy]::BlockLineHeight)
+    $ed.Add_TextChanged({
+            param($ctl, $e)
+            $script:S.Cs2CfgText = $ctl.Text
+        })
+    $script:U.Cs2Editor = $ed
+    [System.Windows.Controls.Grid]::SetColumn($ed, 1)
+    [void]$edGrid.Children.Add($ed)
+
+    $edBorder.Child = $edGrid
+    [System.Windows.Controls.Grid]::SetColumn($edBorder, 0)
+    [void]$grid.Children.Add($edBorder)
+
+    # ---- library ----
+    $libBorder = New-Object System.Windows.Controls.Border
+    $libBorder.Background = Get-GTBrush $script:GTC.Card
+    $libBorder.BorderBrush = Get-GTBrush $script:GTC.Border
+    $libBorder.BorderThickness = New-Object System.Windows.Thickness(1)
+    $libBorder.CornerRadius = New-Object System.Windows.CornerRadius(8)
+
+    $libStack = New-Object System.Windows.Controls.StackPanel
+
+    $searchWrap = New-Object System.Windows.Controls.Border
+    $searchWrap.Padding = New-Object System.Windows.Thickness(12)
+    $searchWrap.BorderBrush = Get-GTBrush $script:GTC.Border
+    $searchWrap.BorderThickness = New-Object System.Windows.Thickness(0, 0, 0, 1)
+
+    if (-not $script:U.Cs2Search) {
+        $sb = New-Object System.Windows.Controls.TextBox
+        $sb.Style = $script:U.Win.FindResource('Field')
+        $sb.FontFamily = New-Object System.Windows.Media.FontFamily('Segoe UI')
+        $sb.Add_TextChanged({
+                Update-GTCs2Library
+                if ($script:U.Cs2SearchHint) {
+                    $script:U.Cs2SearchHint.Visibility =
+                    $(if ($script:U.Cs2Search.Text) { 'Collapsed' } else { 'Visible' })
+                }
+            })
+        $script:U.Cs2Search = $sb
+    }
+    # The box outlives the page it sits on, so detach it from the panel the
+    # last render built or WPF refuses to re-parent it.
+    if ($script:U.Cs2Search.Parent -is [System.Windows.Controls.Decorator]) {
+        $script:U.Cs2Search.Parent.Child = $null
+    } elseif ($script:U.Cs2Search.Parent -is [System.Windows.Controls.Panel]) {
+        [void]$script:U.Cs2Search.Parent.Children.Remove($script:U.Cs2Search)
+    }
+
+    # WPF has no placeholder, so a label sits behind the empty box.
+    $searchStack = New-Object System.Windows.Controls.Grid
+    [void]$searchStack.Children.Add($script:U.Cs2Search)
+    $ph = New-Object System.Windows.Controls.TextBlock
+    $ph.Text = 'Search settings...'
+    $ph.FontFamily = $script:U.Cs2Search.FontFamily
+    $ph.FontSize = $script:U.Cs2Search.FontSize
+    $ph.Foreground = Get-GTBrush $script:GTC.Dim
+    $ph.Margin = New-Object System.Windows.Thickness(10, 0, 0, 0)
+    $ph.VerticalAlignment = 'Center'
+    $ph.HorizontalAlignment = 'Left'
+    $ph.IsHitTestVisible = $false
+    $ph.Visibility = $(if ($script:U.Cs2Search.Text) { 'Collapsed' } else { 'Visible' })
+    $script:U.Cs2SearchHint = $ph
+    [void]$searchStack.Children.Add($ph)
+
+    $searchWrap.Child = $searchStack
+    [void]$libStack.Children.Add($searchWrap)
+
+    $libBody = New-Object System.Windows.Controls.StackPanel
+    $libBody.Margin = New-Object System.Windows.Thickness(8)
+    $script:U.Cs2Lib = $libBody
+    [void]$libStack.Children.Add($libBody)
+
+    $libBorder.Child = $libStack
+    [System.Windows.Controls.Grid]::SetColumn($libBorder, 1)
+    [void]$grid.Children.Add($libBorder)
+
+    Update-GTCs2Library
+    return $grid
+}
+
+function Update-GTCs2Library {
+    <#
+        Refills the library against the search box. Only this panel is
+        rebuilt, so the search box keeps focus while typing.
+
+        Sections come from the file's own banners. A CS2 autoexec writes
+        them as "// ---------- FPS ----------" rather than Apex's four
+        slashes, which is why 04-Cfg.ps1 knows both shapes.
+    #>
+    if (-not $script:U.Cs2Lib) { return }
+    $script:U.Cs2Lib.Children.Clear()
+
+    $q = ''
+    if ($script:U.Cs2Search) { $q = $script:U.Cs2Search.Text }
+    $q = $q.Trim()
+    if (-not $script:S.Cs2LibOpen) { $script:S.Cs2LibOpen = @{} }
+
+    $any = $false
+    foreach ($sec in (Get-GTCfgSections $script:S.Cs2CfgText)) {
+        $hits = @($sec.Keys | Where-Object { -not $q -or $_ -like "*$q*" })
+        if ($hits.Count -eq 0) { continue }
+        $any = $true
+
+        # A search shows everything it matched; otherwise honour the fold.
+        $open = if ($q) { $true } else { [bool]$script:S.Cs2LibOpen[$sec.Name] }
+        $sname = $sec.Name
+        $openMap = $script:S.Cs2LibOpen
+
+        [void]$script:U.Cs2Lib.Children.Add(
+            (New-GTGroupHeader -Text $sname -Note "$($hits.Count)" -Open $open -OnClick {
+                    $openMap[$sname] = -not $openMap[$sname]
+                    Update-GTCs2Library
+                }.GetNewClosure()))
+
+        if (-not $open) { continue }
+
+        foreach ($k in $hits) {
+            $bare = ($k -split '\s+')[0]
+            $isBind = $bare -like 'bind*'
+            $label = if ($isBind) { 'Bind ' + (($k -replace '^bind\S*\s*', '') -replace '"', '') } else { $bare }
+            $cur = Get-GTCvar -Text $script:S.Cs2CfgText -Key $k
+
+            $item = New-Object System.Windows.Controls.StackPanel
+            $item.Margin = New-Object System.Windows.Thickness(6, 2, 6, 10)
+
+            $nm = New-Object System.Windows.Controls.TextBlock
+            $nm.Text = $label
+            $nm.FontFamily = New-Object System.Windows.Media.FontFamily('Consolas')
+            $nm.FontSize = 12
+            $nm.Foreground = Get-GTBrush $script:GTC.Text
+            $nm.TextWrapping = 'Wrap'
+            [void]$item.Children.Add($nm)
+
+            $free = New-Object System.Windows.Controls.TextBlock
+            $free.Text = if ($null -ne $cur) { "now `"$cur`"" } else { 'any value' }
+            $free.FontFamily = New-Object System.Windows.Media.FontFamily('Segoe UI')
+            $free.FontSize = 11
+            $free.Foreground = Get-GTBrush $script:GTC.Sub
+            $free.Margin = New-Object System.Windows.Thickness(0, 3, 0, 0)
+            $free.TextWrapping = 'Wrap'
+            [void]$item.Children.Add($free)
+
+            [void]$script:U.Cs2Lib.Children.Add($item)
+        }
+    }
+
+    if (-not $any) {
+        $empty = New-Object System.Windows.Controls.TextBlock
+        $empty.Text = if ($q) { "Nothing matches `"$q`"." } else { 'No settings in this file yet.' }
+        $empty.FontFamily = New-Object System.Windows.Media.FontFamily('Segoe UI')
+        $empty.FontSize = 12
+        $empty.Foreground = Get-GTBrush $script:GTC.Sub
+        $empty.Margin = New-Object System.Windows.Thickness(8)
+        [void]$script:U.Cs2Lib.Children.Add($empty)
+    }
+}
+
+# --- tab 3: crosshair workshop --------------------------------------------
+<#
+    One workshop builds a crosshair; everything already added collapses to a
+    bar you can rebind or delete. One crosshair, one key, no toggling.
+
+    Nothing here writes a file until "Add to autoexec.cfg" is pressed. The
+    sliders, the code box and the preview are all in memory, which is what
+    lets a drag redraw the picture on every tick without touching the disk.
+
+    Every numeric value collapses to a button showing its number and opens
+    into its own panel with the bar to drag, so twenty settings still read
+    as a list rather than a wall of sliders. One panel is open at a time.
+#>
+
+function Get-GTCs2ChipStyle {
+    <# Called from inside closures, where $script: is not reachable. #>
+    param([bool]$On)
+    return $script:U.Win.FindResource($(if ($On) { 'ChipOn' } else { 'ChipOff' }))
+}
+
+function Close-GTCs2XhPanels {
+    <# Only one value panel is open at a time, so opening closes the rest. #>
+    if (-not $script:U.Cs2XhPops) { return }
+    foreach ($p in $script:U.Cs2XhPops) {
+        $p.Pop.IsOpen = $false
+        $p.Btn.Style = Get-GTCs2ChipStyle $false
+    }
+}
+
+function Close-GTCs2XhPanelsUnlessOwned {
+    <#
+        Anything outside an open panel closes it. The value button itself is
+        exempt: closing here would land before its own Click, which would
+        then see a shut panel and open it straight back up.
+
+        A click inside the panel never arrives here at all, because a Popup
+        hosts its content in its own window rather than in this one.
+    #>
+    param($Source)
+    if (-not $script:U.Cs2XhPops) { return }
+
+    $node = $Source
+    while ($node) {
+        foreach ($p in $script:U.Cs2XhPops) { if ($p.Btn -eq $node) { return } }
+        $node = if ($node -is [System.Windows.Media.Visual]) {
+            [System.Windows.Media.VisualTreeHelper]::GetParent($node)
+        } else { $null }
+    }
+    Close-GTCs2XhPanels
+}
+
+function Register-GTCs2XhDismiss {
+    <#
+        Wired to the window once for the life of the session, not per
+        render: these are the only two handlers on this page that outlive
+        the controls they close, and re-adding them every redraw would stack
+        up a new one each time the tab is opened.
+    #>
+    if ($script:U.Cs2XhDismiss) { return }
+    $script:U.Cs2XhDismiss = $true
+
+    $script:U.Win.Add_PreviewMouseDown({
+            param($sn, $e)
+            Close-GTCs2XhPanelsUnlessOwned $e.OriginalSource
+        })
+    $script:U.Win.Add_PreviewKeyDown({
+            param($sn, $e)
+            if ($e.Key -eq 'Escape') { Close-GTCs2XhPanels }
+        })
+    # A Popup does not move with its target, so a scroll would leave one
+    # floating over the wrong row.
+    $script:U.PageScroll.Add_ScrollChanged({ Close-GTCs2XhPanels })
+}
+
+function Update-GTCs2XhDraft {
+    <#
+        Repaints the preview in place. Dragging a slider must not tear the
+        tab down and rebuild it: that would drop the pointer mid-drag.
+    #>
+    if ($script:U.Cs2XhCanvas) {
+        Update-GTCs2XhPreview -Canvas $script:U.Cs2XhCanvas -C $script:S.Cs2Xh.Draft.C
+    }
+}
+
+function Sync-GTCs2XhEditor {
+    <#
+        Pushes the draft back out to every control. Used when a share code
+        decodes: the code is then driving all twenty settings at once, and
+        the alternative would be rebuilding the tab and taking the caret out
+        of the box being typed into.
+    #>
+    if (-not $script:U.Cs2XhSync) { return }
+    foreach ($fn in $script:U.Cs2XhSync) { & $fn }
+}
+
+function Update-GTCs2XhWrites {
+    if (-not $script:U.Cs2XhWrites) { return }
+    $lines = @(Get-GTCs2XhCfgLines -Crosshairs @($script:S.Cs2Xh.List))
+    $script:U.Cs2XhWrites.Text = $(if ($lines.Count) { $lines -join "`n" } else { '// nothing added yet' })
+}
+
+function New-GTCs2XhCanvas {
+    param([int]$Size = 150)
+    $cv = New-Object System.Windows.Controls.Canvas
+    $cv.Width = $Size
+    $cv.Height = $Size
+    $cv.ClipToBounds = $true
+    # One flat grey. Nothing to read the crosshair against but the crosshair.
+    $cv.Background = Get-GTBrush '#FF2E3236'
+    return $cv
+}
+
+function Update-GTCs2XhPreview {
+    <#
+        Proportional, not pixel exact: the size CS2 actually draws depends on
+        the resolution it is rendering at. Shape, gap, thickness, dot, T,
+        outline and colour are all faithful, which is what you are checking
+        before you bind a code to a key.
+    #>
+    param([Parameter(Mandatory)]$Canvas, [Parameter(Mandatory)][hashtable]$C)
+
+    $Canvas.Children.Clear()
+    $W = [double]$Canvas.Width
+    $H = [double]$Canvas.Height
+    $S = $W / 29.0                       # px per crosshair unit
+    $cx = [math]::Round($W / 2)
+    $cy = [math]::Round($H / 2)
+
+    $th = [math]::Max(1, [math]::Round([double]$C.thickness * $S))
+    $len = [math]::Max(1, [math]::Round([double]$C.size * $S * 2))
+    $gap = [math]::Max(0, [math]::Round(([double]$C.gap + 5) * $S * 0.7))
+    $half = [math]::Floor($th / 2)
+
+    <#
+        x, y, w, h per arm. Two things about this list are load bearing.
+
+        A list rather than @( @(..) @(..) ): an array literal written over
+        several lines is a statement list, and the pipeline unrolls each
+        inner array into the outer one, so four arms arrive as sixteen
+        loose numbers.
+
+        Every element parenthesised: the comma operator binds tighter than
+        arithmetic, so `$cx - $gap - $len, $cy - $half` is read as
+        `$cx - $gap - ($len, $cy) - $half` and fails on an array.
+    #>
+    $rects = New-Object System.Collections.ArrayList
+    [void]$rects.Add(@(($cx - $gap - $len), ($cy - $half), $len, $th))   # left
+    [void]$rects.Add(@(($cx + $gap), ($cy - $half), $len, $th))          # right
+    [void]$rects.Add(@(($cx - $half), ($cy + $gap), $th, $len))          # bottom
+    if (-not $C.t) { [void]$rects.Add(@(($cx - $half), ($cy - $gap - $len), $th, $len)) }
+    if ($C.dot) { [void]$rects.Add(@(($cx - $half), ($cy - $half), $th, $th)) }
+
+    $add = {
+        param($x, $y, $w, $h, $brush)
+        if ($w -le 0 -or $h -le 0) { return }
+        $r = New-Object System.Windows.Shapes.Rectangle
+        $r.Width = $w
+        $r.Height = $h
+        $r.Fill = $brush
+        [System.Windows.Controls.Canvas]::SetLeft($r, [double]$x)
+        [System.Windows.Controls.Canvas]::SetTop($r, [double]$y)
+        [void]$Canvas.Children.Add($r)
+    }
+
+    if ($C.outline) {
+        $ol = [math]::Max(1, [math]::Round([double]$C.outlinethickness * $S * 0.4))
+        $black = New-Object System.Windows.Media.SolidColorBrush(
+            [System.Windows.Media.Color]::FromArgb(217, 0, 0, 0))
+        foreach ($r in $rects) { & $add ($r[0] - $ol) ($r[1] - $ol) ($r[2] + $ol * 2) ($r[3] + $ol * 2) $black }
+    }
+
+    $rgb = Get-GTCs2XhColor -Crosshair $C
+    $a = 255
+    if ($C.usealpha) { $a = [math]::Max(0, [math]::Min(255, [int]$C.alpha)) }
+    $fill = New-Object System.Windows.Media.SolidColorBrush(
+        [System.Windows.Media.Color]::FromArgb($a, $rgb[0], $rgb[1], $rgb[2]))
+    foreach ($r in $rects) { & $add $r[0] $r[1] $r[2] $r[3] $fill }
+}
+
+function New-GTCs2XhRow {
+    <#
+        One cvar: its name on the left, its value on the right as a button
+        that opens the bar to drag. Booleans and the two short lists are
+        chips instead, because a slider for three options is worse than
+        three chips.
+    #>
+    param([Parameter(Mandatory)]$Field, [Parameter(Mandatory)][hashtable]$C)
+
+    $f = $Field
+    $fk = $f.K
+
+    $root = New-Object System.Windows.Controls.StackPanel
+    $root.Margin = New-Object System.Windows.Thickness(0, 0, 18, 0)
+
+    $row = New-Object System.Windows.Controls.Grid
+    $row.MinHeight = 32
+    $cA = New-Object System.Windows.Controls.ColumnDefinition
+    $cA.Width = New-Object System.Windows.GridLength(1, 'Star')
+    $cB = New-Object System.Windows.Controls.ColumnDefinition
+    $cB.Width = 'Auto'
+    [void]$row.ColumnDefinitions.Add($cA)
+    [void]$row.ColumnDefinitions.Add($cB)
+
+    $lab = New-Object System.Windows.Controls.StackPanel
+    $lab.Orientation = 'Horizontal'
+    $lab.VerticalAlignment = 'Center'
+    $ln = New-Object System.Windows.Controls.TextBlock
+    $ln.Text = $f.L
+    $ln.FontFamily = New-Object System.Windows.Media.FontFamily('Consolas')
+    $ln.FontSize = 12
+    $ln.Foreground = Get-GTBrush $script:GTC.Sub
+    $ln.ToolTip = $f.Cvar
+    [void]$lab.Children.Add($ln)
+    if ($f.ContainsKey('Only') -and $f.Only) {
+        $lo = New-Object System.Windows.Controls.TextBlock
+        $lo.Text = $f.Only
+        $lo.FontFamily = New-Object System.Windows.Media.FontFamily('Segoe UI')
+        $lo.FontSize = 10
+        $lo.Foreground = Get-GTBrush $script:GTC.Dim
+        $lo.Margin = New-Object System.Windows.Thickness(8, 0, 0, 0)
+        $lo.VerticalAlignment = 'Center'
+        [void]$lab.Children.Add($lo)
+    }
+    [System.Windows.Controls.Grid]::SetColumn($lab, 0)
+    [void]$row.Children.Add($lab)
+
+    $slot = New-Object System.Windows.Controls.StackPanel
+    $slot.Orientation = 'Horizontal'
+    $slot.HorizontalAlignment = 'Right'
+    $slot.VerticalAlignment = 'Center'
+    [System.Windows.Controls.Grid]::SetColumn($slot, 1)
+    [void]$row.Children.Add($slot)
+    [void]$root.Children.Add($row)
+
+    # ---- booleans ----
+    if ($f.T -eq 'bool') {
+        $btn = New-Object System.Windows.Controls.Button
+        $btn.FontFamily = New-Object System.Windows.Media.FontFamily('Consolas')
+        $btn.FontSize = 11
+        $btn.MinWidth = 54
+        $btn.Cursor = 'Hand'
+        $btn.Padding = New-Object System.Windows.Thickness(9, 4, 9, 4)
+        $btn.Style = Get-GTCs2ChipStyle ([bool]$C[$fk])
+        $btn.Content = $(if ($C[$fk]) { 'on' } else { 'off' })
+        $btn.Add_Click({
+                param($sn, $e)
+                $C[$fk] = -not [bool]$C[$fk]
+                $sn.Content = $(if ($C[$fk]) { 'on' } else { 'off' })
+                $sn.Style = Get-GTCs2ChipStyle ([bool]$C[$fk])
+                Update-GTCs2XhDraft
+            }.GetNewClosure())
+        [void]$slot.Children.Add($btn)
+
+        [void]$script:U.Cs2XhSync.Add({
+                $btn.Content = $(if ($C[$fk]) { 'on' } else { 'off' })
+                $btn.Style = Get-GTCs2ChipStyle ([bool]$C[$fk])
+            }.GetNewClosure())
+        return $root
+    }
+
+    # ---- short lists ----
+    if ($f.T -eq 'seg') {
+        $wp = New-Object System.Windows.Controls.StackPanel
+        $wp.Orientation = 'Horizontal'
+        foreach ($o in $f.Opts) {
+            $b = New-Object System.Windows.Controls.Button
+            $b.Tag = $o
+            $b.Content = $(if ($f.ContainsKey('Names') -and $f.Names.ContainsKey($o)) { $f.Names[$o] } else { $o })
+            $b.FontFamily = New-Object System.Windows.Media.FontFamily('Consolas')
+            $b.FontSize = 11
+            $b.MinWidth = 30
+            $b.Cursor = 'Hand'
+            $b.Margin = New-Object System.Windows.Thickness(0, 0, 4, 0)
+            $b.Padding = New-Object System.Windows.Thickness(8, 4, 8, 4)
+            $b.Style = Get-GTCs2ChipStyle ([string]$C[$fk] -eq [string]$o)
+            $b.Add_Click({
+                    param($sn, $e)
+                    $C[$fk] = [string]$sn.Tag
+                    foreach ($sib in $wp.Children) { $sib.Style = Get-GTCs2ChipStyle ([string]$sib.Tag -eq [string]$C[$fk]) }
+                    Update-GTCs2XhDraft
+                }.GetNewClosure())
+            [void]$wp.Children.Add($b)
+        }
+        [void]$slot.Children.Add($wp)
+
+        [void]$script:U.Cs2XhSync.Add({
+                foreach ($sib in $wp.Children) { $sib.Style = Get-GTCs2ChipStyle ([string]$sib.Tag -eq [string]$C[$fk]) }
+            }.GetNewClosure())
+        return $root
+    }
+
+    <#
+        The panel every numeric value opens into.
+
+        A Popup, not a Border in the row. Inline it was part of the layout:
+        opening one grew its grid row and pushed everything under it down,
+        so the list moved while you were reaching for it. A Popup is drawn
+        over the card instead and the settings behind it never move.
+
+        A Popup does not follow its target when the page scrolls, so
+        Show-GTCs2Crosshair closes them all on a scroll rather than leaving
+        one hanging over the wrong row.
+    #>
+    $panel = New-Object System.Windows.Controls.Border
+    $panel.Background = Get-GTBrush '#FF101010'
+    $panel.BorderBrush = Get-GTBrush $script:GTC.Border
+    $panel.BorderThickness = New-Object System.Windows.Thickness(1)
+    $panel.CornerRadius = New-Object System.Windows.CornerRadius(6)
+    $panel.Padding = New-Object System.Windows.Thickness(13, 10, 13, 12)
+    $panel.Width = 250
+    $body = New-Object System.Windows.Controls.StackPanel
+    $panel.Child = $body
+
+    $pop = New-Object System.Windows.Controls.Primitives.Popup
+    $pop.Child = $panel
+    $pop.Placement = 'Bottom'
+    $pop.VerticalOffset = 7
+    $pop.AllowsTransparency = $true
+    # Closed by this page, not by WPF: with StaysOpen off the outside click
+    # that closes it lands before the button's own Click, so clicking the
+    # open button would close and immediately reopen it.
+    $pop.StaysOpen = $true
+
+    $btn = New-Object System.Windows.Controls.Button
+    $btn.FontFamily = New-Object System.Windows.Media.FontFamily('Consolas')
+    $btn.FontSize = 11
+    $btn.MinWidth = 62
+    $btn.Cursor = 'Hand'
+    $btn.Padding = New-Object System.Windows.Thickness(9, 4, 9, 4)
+    $btn.Style = Get-GTCs2ChipStyle $false
+    [void]$slot.Children.Add($btn)
+
+    $pop.PlacementTarget = $btn
+    $btn.Add_Click({
+            param($sn, $e)
+            $wasOpen = $pop.IsOpen
+            Close-GTCs2XhPanels
+            if (-not $wasOpen) {
+                # Right edge to right edge, so the panel opens under the
+                # number it belongs to instead of running off toward the
+                # label. Read at open time: before layout the width is zero.
+                $pop.HorizontalOffset = $sn.ActualWidth - $panel.Width
+                $pop.IsOpen = $true
+                $sn.Style = Get-GTCs2ChipStyle $true
+            }
+        }.GetNewClosure())
+    [void]$script:U.Cs2XhPops.Add(@{ Btn = $btn; Pop = $pop })
+
+    # ---- colour: three bars, one per channel ----
+    if ($f.T -eq 'rgb') {
+        $swatch = New-Object System.Windows.Controls.Border
+        $swatch.Width = 12
+        $swatch.Height = 12
+        $swatch.CornerRadius = New-Object System.Windows.CornerRadius(3)
+        $swatch.BorderBrush = Get-GTBrush '#FF000000'
+        $swatch.BorderThickness = New-Object System.Windows.Thickness(1)
+        $swatch.VerticalAlignment = 'Center'
+        $swatch.Margin = New-Object System.Windows.Thickness(0, 0, 7, 0)
+        $vt = New-Object System.Windows.Controls.TextBlock
+        $vt.VerticalAlignment = 'Center'
+        $content = New-Object System.Windows.Controls.StackPanel
+        $content.Orientation = 'Horizontal'
+        [void]$content.Children.Add($swatch)
+        [void]$content.Children.Add($vt)
+        $btn.Content = $content
+        $btn.MinWidth = 112
+
+        $bars = @{}
+        $guard = @{ On = $false }
+
+        $paint = {
+            $eff = Get-GTCs2XhColor -Crosshair $C
+            $vt.Text = ($eff -join ' ')
+            $swatch.Background = New-Object System.Windows.Media.SolidColorBrush(
+                [System.Windows.Media.Color]::FromRgb($eff[0], $eff[1], $eff[2]))
+        }.GetNewClosure()
+
+        foreach ($ch in @(@('r', 'R'), @('g', 'G'), @('b', 'B'))) {
+            $cid = $ch[0]
+            $line = New-Object System.Windows.Controls.Grid
+            $q1 = New-Object System.Windows.Controls.ColumnDefinition
+            $q1.Width = 'Auto'
+            $q2 = New-Object System.Windows.Controls.ColumnDefinition
+            $q2.Width = New-Object System.Windows.GridLength(1, 'Star')
+            $q3 = New-Object System.Windows.Controls.ColumnDefinition
+            $q3.Width = New-Object System.Windows.GridLength(38)
+            [void]$line.ColumnDefinitions.Add($q1)
+            [void]$line.ColumnDefinitions.Add($q2)
+            [void]$line.ColumnDefinitions.Add($q3)
+
+            $tag = New-Object System.Windows.Controls.TextBlock
+            $tag.Text = $ch[1]
+            $tag.FontFamily = New-Object System.Windows.Media.FontFamily('Consolas')
+            $tag.FontSize = 11
+            $tag.Width = 16
+            $tag.Foreground = Get-GTBrush $script:GTC.Dim
+            $tag.VerticalAlignment = 'Center'
+            [System.Windows.Controls.Grid]::SetColumn($tag, 0)
+            [void]$line.Children.Add($tag)
+
+            $sl = New-Object System.Windows.Controls.Slider
+            $sl.Style = $script:U.Win.FindResource('Slide')
+            $sl.Minimum = 0
+            $sl.Maximum = 255
+            $sl.TickFrequency = 1
+            $sl.SmallChange = 1
+            $sl.LargeChange = 16
+            $sl.Margin = New-Object System.Windows.Thickness(6, 0, 8, 0)
+            [System.Windows.Controls.Grid]::SetColumn($sl, 1)
+            [void]$line.Children.Add($sl)
+
+            $ro = New-Object System.Windows.Controls.TextBlock
+            $ro.FontFamily = New-Object System.Windows.Media.FontFamily('Consolas')
+            $ro.FontSize = 11
+            $ro.Foreground = Get-GTBrush $script:GTC.Text
+            $ro.TextAlignment = 'Right'
+            $ro.VerticalAlignment = 'Center'
+            [System.Windows.Controls.Grid]::SetColumn($ro, 2)
+            [void]$line.Children.Add($ro)
+
+            $sl.Add_ValueChanged({
+                    param($sn, $e)
+                    $v = [int][math]::Round($sn.Value)
+                    $ro.Text = [string]$v
+                    if (-not $guard.On) {
+                        <#
+                            Dragging any channel means a custom colour, so
+                            cl_crosshaircolor is pinned to 5 and the other two
+                            channels are carried over from whichever fixed
+                            colour was in force. Without this a code that
+                            picked green would keep drawing green.
+                        #>
+                        if ([string]$C.color -ne '5') {
+                            $was = Get-GTCs2XhColor -Crosshair $C
+                            $C.r = $was[0]; $C.g = $was[1]; $C.b = $was[2]
+                            $C.color = '5'
+                        }
+                        $C[$cid] = $v
+                        & $paint
+                        Update-GTCs2XhDraft
+                    }
+                }.GetNewClosure())
+
+            $bars[$cid] = $sl
+            [void]$body.Children.Add($line)
+        }
+
+        $push = {
+            # Guarded: setting three bars from a decoded code must not read
+            # back as three drags and overwrite the colour it just set.
+            $guard.On = $true
+            $eff = Get-GTCs2XhColor -Crosshair $C
+            $bars['r'].Value = [double]$eff[0]
+            $bars['g'].Value = [double]$eff[1]
+            $bars['b'].Value = [double]$eff[2]
+            $guard.On = $false
+            & $paint
+        }.GetNewClosure()
+
+        & $push
+        [void]$script:U.Cs2XhSync.Add($push)
+        return $root
+    }
+
+    # ---- one number, one bar ----
+    $line = New-Object System.Windows.Controls.Grid
+    $q2 = New-Object System.Windows.Controls.ColumnDefinition
+    $q2.Width = New-Object System.Windows.GridLength(1, 'Star')
+    $q3 = New-Object System.Windows.Controls.ColumnDefinition
+    $q3.Width = New-Object System.Windows.GridLength(44)
+    [void]$line.ColumnDefinitions.Add($q2)
+    [void]$line.ColumnDefinitions.Add($q3)
+
+    $sl = New-Object System.Windows.Controls.Slider
+    $sl.Style = $script:U.Win.FindResource('Slide')
+    $sl.Minimum = [double]$f.Min
+    $sl.Maximum = [double]$f.Max
+    $sl.TickFrequency = [double]$f.Step
+    $sl.SmallChange = [double]$f.Step
+    $sl.LargeChange = [double]$f.Step * 10
+    $sl.Margin = New-Object System.Windows.Thickness(0, 0, 8, 0)
+    [System.Windows.Controls.Grid]::SetColumn($sl, 0)
+    [void]$line.Children.Add($sl)
+
+    $ro = New-Object System.Windows.Controls.TextBlock
+    $ro.FontFamily = New-Object System.Windows.Media.FontFamily('Consolas')
+    $ro.FontSize = 11
+    $ro.Foreground = Get-GTBrush $script:GTC.Text
+    $ro.TextAlignment = 'Right'
+    $ro.VerticalAlignment = 'Center'
+    [System.Windows.Controls.Grid]::SetColumn($ro, 1)
+    [void]$line.Children.Add($ro)
+    [void]$body.Children.Add($line)
+
+    $ends = New-Object System.Windows.Controls.TextBlock
+    $ends.Text = (Format-GTCs2Num $f.Min) + ' to ' + (Format-GTCs2Num $f.Max)
+    $ends.FontFamily = New-Object System.Windows.Media.FontFamily('Consolas')
+    $ends.FontSize = 10
+    $ends.Foreground = Get-GTBrush $script:GTC.Dim
+    $ends.Margin = New-Object System.Windows.Thickness(0, 6, 0, 0)
+    [void]$body.Children.Add($ends)
+
+    $sl.Add_ValueChanged({
+            param($sn, $e)
+            # Snapped to the step so the readout never shows 0.30000000000004.
+            $v = [math]::Round($sn.Value, 3)
+            $C[$fk] = $v
+            $txt = Format-GTCs2Num $v
+            $ro.Text = $txt
+            $btn.Content = $txt
+            Update-GTCs2XhDraft
+        }.GetNewClosure())
+
+    $push = {
+        # Clamped into the bar's own range, and written back, so the number
+        # on the button is always the number that would be written out.
+        $v = [double](Format-GTCs2Num $C[$fk])
+        $v = [math]::Max([double]$f.Min, [math]::Min([double]$f.Max, $v))
+        $C[$fk] = $v
+        $sl.Value = $v
+        $txt = Format-GTCs2Num $v
+        $ro.Text = $txt
+        $btn.Content = $txt
+    }.GetNewClosure()
+
+    & $push
+    [void]$script:U.Cs2XhSync.Add($push)
+    return $root
+}
+
+function New-GTCs2XhEditor {
+    <# The whole cvar list, grouped, two to a line. #>
+    param([Parameter(Mandatory)][hashtable]$C)
+
+    $script:U.Cs2XhSync = New-Object System.Collections.ArrayList
+    $stack = New-Object System.Windows.Controls.StackPanel
+
+    foreach ($g in $script:GTCs2XhGroups) {
+        $rows = @($script:GTCs2XhFields | Where-Object { $_.G -eq $g })
+        if ($rows.Count -eq 0) { continue }
+
+        $h = New-Object System.Windows.Controls.TextBlock
+        $h.Text = $g.ToUpperInvariant()
+        $h.FontFamily = New-Object System.Windows.Media.FontFamily('Segoe UI')
+        $h.FontSize = 10
+        $h.FontWeight = 'SemiBold'
+        $h.Foreground = Get-GTBrush $script:GTC.Dim
+        $h.Margin = New-Object System.Windows.Thickness(0, 14, 0, 6)
+        [void]$stack.Children.Add($h)
+
+        $grid = New-Object System.Windows.Controls.Grid
+        foreach ($i in 0, 1) {
+            $col = New-Object System.Windows.Controls.ColumnDefinition
+            $col.Width = New-Object System.Windows.GridLength(1, 'Star')
+            [void]$grid.ColumnDefinitions.Add($col)
+        }
+        for ($i = 0; $i -lt [math]::Ceiling($rows.Count / 2); $i++) {
+            $rd = New-Object System.Windows.Controls.RowDefinition
+            $rd.Height = 'Auto'
+            [void]$grid.RowDefinitions.Add($rd)
+        }
+        for ($i = 0; $i -lt $rows.Count; $i++) {
+            $cell = New-GTCs2XhRow -Field $rows[$i] -C $C
+            [System.Windows.Controls.Grid]::SetRow($cell, [int][math]::Floor($i / 2))
+            [System.Windows.Controls.Grid]::SetColumn($cell, $i % 2)
+            [void]$grid.Children.Add($cell)
+        }
+        [void]$stack.Children.Add($grid)
+    }
+    return $stack
+}
+
+function Get-GTCs2KeyName {
+    <#
+        A WPF key event to the name CS2 binds. Alt arrives as Key.System
+        with the real key in SystemKey, which is why that is unwrapped
+        first. Numpad names are Source's own, not the digit: kp_end, not
+        kp_1.
+    #>
+    param([Parameter(Mandatory)]$E)
+
+    $k = $E.Key
+    if ($k -eq [System.Windows.Input.Key]::System) { $k = $E.SystemKey }
+    $n = [string]$k
+    if ($n -match '^D([0-9])$') { return $Matches[1] }
+    if ($n -match '^[A-Z]$') { return $n.ToLowerInvariant() }
+    if ($n -match '^F[0-9]{1,2}$') { return $n.ToLowerInvariant() }
+    if ($script:GTCs2KeyMap.ContainsKey($n)) { return $script:GTCs2KeyMap[$n] }
+    return $null
+}
+
+function New-GTCs2KeyButton {
+    <#
+        A key field you press rather than pick, so anything CS2 binds is
+        reachable and not just whatever a dropdown happened to list. Click
+        again, click away, or press Escape to cancel.
+    #>
+    param([AllowEmptyString()][string]$Key, [Parameter(Mandatory)][scriptblock]$OnKey)
+
+    $b = New-Object System.Windows.Controls.Button
+    $b.FontFamily = New-Object System.Windows.Media.FontFamily('Consolas')
+    $b.FontSize = 11
+    $b.MinWidth = 104
+    $b.Cursor = 'Hand'
+    $b.Padding = New-Object System.Windows.Thickness(10, 5, 10, 5)
+    $b.Style = Get-GTCs2ChipStyle $false
+    $b.Content = $(if ($Key) { $Key } else { 'set a key' })
+
+    $st = @{ On = $false; Key = $Key }
+    $h = $OnKey
+
+    $stop = {
+        $st.On = $false
+        $b.Style = Get-GTCs2ChipStyle $false
+        $b.Content = $(if ($st.Key) { $st.Key } else { 'set a key' })
+    }.GetNewClosure()
+
+    $take = {
+        param($name)
+        $st.Key = $name
+        & $stop
+        & $h $name
+    }.GetNewClosure()
+
+    $b.Add_Click({
+            param($sn, $e)
+            if ($st.On) { & $stop; return }
+            $st.On = $true
+            $sn.Style = Get-GTCs2ChipStyle $true
+            $sn.Content = 'press a key'
+            [void]$sn.Focus()
+        }.GetNewClosure())
+
+    $b.Add_PreviewKeyDown({
+            param($sn, $e)
+            if (-not $st.On) { return }
+            $e.Handled = $true
+            $name = Get-GTCs2KeyName $e
+            if (-not $name) { return }
+            if ($name -eq 'escape') { & $stop; return }
+            & $take $name
+        }.GetNewClosure())
+
+    # Mouse 4 and 5 while the button has focus, which is where the pointer
+    # already is after the click that started the capture.
+    $b.Add_PreviewMouseDown({
+            param($sn, $e)
+            if (-not $st.On) { return }
+            if ($e.ChangedButton -eq 'XButton1') { $e.Handled = $true; & $take 'mouse4' }
+            elseif ($e.ChangedButton -eq 'XButton2') { $e.Handled = $true; & $take 'mouse5' }
+        }.GetNewClosure())
+
+    $b.Add_LostKeyboardFocus({
+            param($sn, $e)
+            if ($st.On) { & $stop }
+        }.GetNewClosure())
+
+    return $b
+}
+
+function Reset-GTCs2XhDraft {
+    <# Called rather than inlined: a closure cannot reach $script:. #>
+    $script:S.Cs2Xh.Draft = @{ Name = ''; Key = ''; Code = ''; C = (New-GTCs2Crosshair) }
+}
+
+function Add-GTCs2XhToCfg {
+    <#
+        Writes the block into autoexec.cfg. Everything outside the two
+        banners comes back byte identical, so a hand-written config keeps
+        its own lines, its comments and its order.
+    #>
+    if (-not (Test-GTCs2Writable)) { return }
+    $script:S.Cs2CfgText = Set-GTCs2XhBlock -Text $script:S.Cs2CfgText -Crosshairs @($script:S.Cs2Xh.List)
+    Save-GTCs2Cfg
+    Show-GTCs2Tab
+}
+
+function Show-GTCs2Crosshair {
+    $xh = $script:S.Cs2Xh
+    $draft = $xh.Draft
+    $c = $draft.C
+    $list = $xh.List
+    $script:U.Cs2XhPops = New-Object System.Collections.ArrayList
+    Register-GTCs2XhDismiss
+
+    # --- the workshop ----------------------------------------------------
+    Add-GTPage (New-GTSection 'Workshop')
+
+    $top = New-Object System.Windows.Controls.Grid
+    $pc = New-Object System.Windows.Controls.ColumnDefinition
+    $pc.Width = 'Auto'
+    $bc = New-Object System.Windows.Controls.ColumnDefinition
+    $bc.Width = New-Object System.Windows.GridLength(1, 'Star')
+    [void]$top.ColumnDefinitions.Add($pc)
+    [void]$top.ColumnDefinitions.Add($bc)
+
+    $frame = New-Object System.Windows.Controls.Border
+    $frame.BorderBrush = Get-GTBrush $script:GTC.Border
+    $frame.BorderThickness = New-Object System.Windows.Thickness(1)
+    $frame.CornerRadius = New-Object System.Windows.CornerRadius(8)
+    $frame.VerticalAlignment = 'Top'
+    $frame.Margin = New-Object System.Windows.Thickness(0, 0, 20, 0)
+    $frame.ClipToBounds = $true
+    $canvas = New-GTCs2XhCanvas -Size 150
+    $frame.Child = $canvas
+    $script:U.Cs2XhCanvas = $canvas
+    [System.Windows.Controls.Grid]::SetColumn($frame, 0)
+    [void]$top.Children.Add($frame)
+
+    # --- share code, name, key -------------------------------------------
+    $build = New-Object System.Windows.Controls.Grid
+    $lc = New-Object System.Windows.Controls.ColumnDefinition
+    $lc.Width = New-Object System.Windows.GridLength(84)
+    $fc = New-Object System.Windows.Controls.ColumnDefinition
+    $fc.Width = New-Object System.Windows.GridLength(1, 'Star')
+    [void]$build.ColumnDefinitions.Add($lc)
+    [void]$build.ColumnDefinitions.Add($fc)
+    foreach ($i in 0, 1, 2, 3) {
+        $rd = New-Object System.Windows.Controls.RowDefinition
+        $rd.Height = 'Auto'
+        [void]$build.RowDefinitions.Add($rd)
+    }
+
+    $addLabel = {
+        param($text, $rowIndex)
+        $t = New-Object System.Windows.Controls.TextBlock
+        $t.Text = $text
+        $t.FontFamily = New-Object System.Windows.Media.FontFamily('Segoe UI')
+        $t.FontSize = 12
+        $t.Foreground = Get-GTBrush $script:GTC.Sub
+        $t.VerticalAlignment = 'Center'
+        $t.Margin = New-Object System.Windows.Thickness(0, 0, 0, 10)
+        [System.Windows.Controls.Grid]::SetRow($t, $rowIndex)
+        [System.Windows.Controls.Grid]::SetColumn($t, 0)
+        [void]$build.Children.Add($t)
+    }
+
+    & $addLabel 'Share code' 0
+    $codeCell = New-Object System.Windows.Controls.StackPanel
+    $codeCell.Margin = New-Object System.Windows.Thickness(0, 0, 0, 10)
+    $codeBox = New-Object System.Windows.Controls.TextBox
+    $codeBox.Style = $script:U.Win.FindResource('Field')
+    $codeBox.FontFamily = New-Object System.Windows.Media.FontFamily('Consolas')
+    $codeBox.Text = $draft.Code
+    $codeState = New-Object System.Windows.Controls.TextBlock
+    $codeState.FontFamily = New-Object System.Windows.Media.FontFamily('Segoe UI')
+    $codeState.FontSize = 11
+    $codeState.TextWrapping = 'Wrap'
+    $codeState.Margin = New-Object System.Windows.Thickness(2, 5, 0, 0)
+    [void]$codeCell.Children.Add($codeBox)
+    [void]$codeCell.Children.Add($codeState)
+    [System.Windows.Controls.Grid]::SetRow($codeCell, 0)
+    [System.Windows.Controls.Grid]::SetColumn($codeCell, 1)
+    [void]$build.Children.Add($codeCell)
+
+    & $addLabel 'Name' 1
+    $nameBox = New-Object System.Windows.Controls.TextBox
+    $nameBox.Style = $script:U.Win.FindResource('Field')
+    $nameBox.Text = $draft.Name
+    $nameBox.Margin = New-Object System.Windows.Thickness(0, 0, 0, 10)
+    [System.Windows.Controls.Grid]::SetRow($nameBox, 1)
+    [System.Windows.Controls.Grid]::SetColumn($nameBox, 1)
+    [void]$build.Children.Add($nameBox)
+    $nameBox.Add_TextChanged({ param($sn, $e) $draft.Name = $sn.Text }.GetNewClosure())
+
+    & $addLabel 'Key' 2
+    $keyBtn = New-GTCs2KeyButton -Key $draft.Key -OnKey {
+        param($k) $draft.Key = $k
+    }.GetNewClosure()
+    $keyBtn.HorizontalAlignment = 'Left'
+    $keyBtn.Margin = New-Object System.Windows.Thickness(0, 0, 0, 10)
+    [System.Windows.Controls.Grid]::SetRow($keyBtn, 2)
+    [System.Windows.Controls.Grid]::SetColumn($keyBtn, 1)
+    [void]$build.Children.Add($keyBtn)
+
+    # Brushes as locals: this handler is a closure, and $script: does not
+    # survive GetNewClosure.
+    $brOk = Get-GTBrush $script:GTC.Good
+    $brIdle = Get-GTBrush $script:GTC.Dim
+    $brBad = Get-GTBrush $script:GTC.Warn
+
+    # A code that decodes drives every control, so the picture is the code.
+    $codeBox.Add_TextChanged({
+            param($sn, $e)
+            $draft.Code = $sn.Text
+            $st = Test-GTCs2ShareCode $sn.Text
+            $codeState.Text = $st.Message
+            $codeState.Foreground = $(if ($st.Ok) { $brOk } elseif ($st.Empty) { $brIdle } else { $brBad })
+            if ($st.Ok) {
+                [void](Set-GTCs2XhFromCode -Crosshair $c -Code $sn.Text)
+                Sync-GTCs2XhEditor
+                Update-GTCs2XhDraft
+            }
+        }.GetNewClosure())
+
+    $foot = New-Object System.Windows.Controls.StackPanel
+    $foot.Orientation = 'Horizontal'
+    $addBtn = New-GTButton -Text 'Add crosshair' -OnClick {
+        if (-not $draft.Key) {
+            Set-GTStatus 'Press a key for this crosshair first.' warn
+            return
+        }
+        if (-not $draft.Name) { $draft.Name = 'crosshair ' + ($list.Count + 1) }
+        $copy = @{}
+        foreach ($k in $c.Keys) { $copy[$k] = $c[$k] }
+        [void]$list.Add(@{ Name = $draft.Name; Key = $draft.Key; Code = $draft.Code.Trim(); C = $copy })
+        Reset-GTCs2XhDraft
+        Show-GTCs2Tab
+        Set-GTStatus 'Added. "Add to autoexec.cfg" writes the file.' info
+    }.GetNewClosure()
+    $clearBtn = New-GTButton -Text 'Clear' -OnClick {
+        Reset-GTCs2XhDraft
+        Show-GTCs2Tab
+    }
+    $clearBtn.Margin = New-Object System.Windows.Thickness(8, 0, 0, 0)
+    [void]$foot.Children.Add($addBtn)
+    [void]$foot.Children.Add($clearBtn)
+    [System.Windows.Controls.Grid]::SetRow($foot, 3)
+    [System.Windows.Controls.Grid]::SetColumn($foot, 1)
+    [void]$build.Children.Add($foot)
+
+    [System.Windows.Controls.Grid]::SetColumn($build, 1)
+    [void]$top.Children.Add($build)
+
+    $wsStack = New-Object System.Windows.Controls.StackPanel
+    [void]$wsStack.Children.Add($top)
+
+    $rule = New-Object System.Windows.Controls.Border
+    $rule.Height = 1
+    $rule.Background = Get-GTBrush $script:GTC.Border
+    $rule.Margin = New-Object System.Windows.Thickness(0, 18, 0, 0)
+    [void]$wsStack.Children.Add($rule)
+    [void]$wsStack.Children.Add((New-GTCs2XhEditor -C $c))
+
+    Add-GTPage (New-GTCard -Stack -Control $wsStack)
+
+    # The state line only has something to say once there is a code.
+    $st0 = Test-GTCs2ShareCode $draft.Code
+    $codeState.Text = $st0.Message
+    $codeState.Foreground = $(if ($st0.Ok) { $brOk } elseif ($st0.Empty) { $brIdle } else { $brBad })
+    Update-GTCs2XhPreview -Canvas $canvas -C $c
+
+    # --- what has been added ---------------------------------------------
+    Add-GTPage (New-GTSection 'Your crosshairs')
+
+    if ($list.Count -eq 0) {
+        Add-GTPage (New-GTCard -Desc 'Nothing added yet. Build one above and it lands here.')
+    } else {
+        for ($i = 0; $i -lt $list.Count; $i++) {
+            $x = $list[$i]
+            $idx = $i
+
+            $bar = New-Object System.Windows.Controls.Grid
+            foreach ($w in @('Auto', 'Star', 'Auto', 'Auto')) {
+                $cd = New-Object System.Windows.Controls.ColumnDefinition
+                $cd.Width = $(if ($w -eq 'Star') { New-Object System.Windows.GridLength(1, 'Star') } else { 'Auto' })
+                [void]$bar.ColumnDefinitions.Add($cd)
+            }
+
+            $mini = New-Object System.Windows.Controls.Border
+            $mini.BorderBrush = Get-GTBrush $script:GTC.Border
+            $mini.BorderThickness = New-Object System.Windows.Thickness(1)
+            $mini.CornerRadius = New-Object System.Windows.CornerRadius(5)
+            $mini.ClipToBounds = $true
+            $mini.VerticalAlignment = 'Center'
+            $mini.Margin = New-Object System.Windows.Thickness(0, 0, 14, 0)
+            $mc = New-GTCs2XhCanvas -Size 46
+            $mini.Child = $mc
+            Update-GTCs2XhPreview -Canvas $mc -C $x.C
+            [System.Windows.Controls.Grid]::SetColumn($mini, 0)
+            [void]$bar.Children.Add($mini)
+
+            $meta = New-Object System.Windows.Controls.StackPanel
+            $meta.VerticalAlignment = 'Center'
+            [void]$meta.Children.Add((New-GTText $(if ($x.Name) { $x.Name } else { 'Untitled' }) 'Ttl'))
+            $sub = New-Object System.Windows.Controls.TextBlock
+            $cvline = Get-GTCs2XhCvarLine -C $x.C
+            $sub.Text = $(if ($x.Code) { $x.Code } elseif ($cvline.Length -gt 56) { $cvline.Substring(0, 56) + '...' } else { $cvline })
+            $sub.FontFamily = New-Object System.Windows.Media.FontFamily('Consolas')
+            $sub.FontSize = 11
+            $sub.Foreground = Get-GTBrush $script:GTC.Dim
+            $sub.TextTrimming = 'CharacterEllipsis'
+            $sub.Margin = New-Object System.Windows.Thickness(0, 2, 12, 0)
+            [void]$meta.Children.Add($sub)
+            [System.Windows.Controls.Grid]::SetColumn($meta, 1)
+            [void]$bar.Children.Add($meta)
+
+            $rebind = New-GTCs2KeyButton -Key $x.Key -OnKey {
+                param($k)
+                $x.Key = $k
+                Update-GTCs2XhWrites
+            }.GetNewClosure()
+            $rebind.VerticalAlignment = 'Center'
+            [System.Windows.Controls.Grid]::SetColumn($rebind, 2)
+            [void]$bar.Children.Add($rebind)
+
+            $del = New-GTButton -Text 'Delete' -OnClick {
+                $list.RemoveAt($idx)
+                Show-GTCs2Tab
+            }.GetNewClosure()
+            $del.Margin = New-Object System.Windows.Thickness(8, 0, 0, 0)
+            $del.VerticalAlignment = 'Center'
+            [System.Windows.Controls.Grid]::SetColumn($del, 3)
+            [void]$bar.Children.Add($del)
+
+            Add-GTPage (New-GTCard -Stack -Control $bar)
+        }
+    }
+
+    # --- what it writes ---------------------------------------------------
+    Add-GTPage (New-GTSection 'Writes')
+
+    $out = New-Object System.Windows.Controls.StackPanel
+
+    $emitWrap = New-Object System.Windows.Controls.Border
+    $emitWrap.Background = Get-GTBrush $script:GTC.Field
+    $emitWrap.BorderBrush = Get-GTBrush $script:GTC.Border
+    $emitWrap.BorderThickness = New-Object System.Windows.Thickness(1)
+    $emitWrap.CornerRadius = New-Object System.Windows.CornerRadius(8)
+    $emitWrap.Padding = New-Object System.Windows.Thickness(14)
+    $emit = New-Object System.Windows.Controls.TextBlock
+    $emit.FontFamily = New-Object System.Windows.Media.FontFamily('Consolas')
+    $emit.FontSize = 11.5
+    $emit.LineHeight = 17
+    $emit.LineStackingStrategy = 'BlockLineHeight'
+    $emit.Foreground = Get-GTBrush $script:GTC.Sub
+    $emitWrap.Child = $emit
+    $script:U.Cs2XhWrites = $emit
+    Update-GTCs2XhWrites
+    [void]$out.Children.Add($emitWrap)
+
+    $writeBtn = New-GTButton -Text 'Add to autoexec.cfg' -Style 'Accent' -OnClick { Add-GTCs2XhToCfg }
+    $writeRow = New-GTRow @($writeBtn) 'Left'
+    $writeRow.Margin = New-Object System.Windows.Thickness(0, 12, 0, 0)
+    [void]$out.Children.Add($writeRow)
+
+    Add-GTPage (New-GTCard -Title 'What goes into autoexec.cfg' -Stack -Control $out `
+            -Desc 'One alias and one bind per crosshair. A crosshair with a code writes the code; one built here writes its cvars.' `
+            -Hint ('apply_crosshair_code' + $script:GTSep + 'registered in client.dll') `
+            -Message (New-GTMessage 'Whether apply_crosshair_code is allowed mid-match still needs one game to confirm. A hand-built crosshair writes plain cvars and does not depend on it.' info))
+
+    if (Test-GTCs2Running) {
+        Set-GTStatus 'CS2 is running. Close it before writing the config.' warn
+    }
+}
+# --- tab 4: launch options ------------------------------------------------
+<#
+    Every switch here writes localconfig.vdf as soon as it moves, the same
+    way the renderer card on the Video tab does, and each one edits only its
+    own flag. The string belongs to the player: it can carry anything Steam
+    accepts, and rebuilding it from this list would delete whatever else is
+    in there, the renderer included.
+#>
+function Show-GTCs2Launch {
+    $steamUp = Test-GTSteamRunning
+    $opts = [string]$script:S.Cs2Launch
+    $known = ($null -ne $script:S.Cs2Launch)
+
+    # --- what Steam actually has right now --------------------------------
+    Add-GTPage (New-GTSection 'Steam')
+
+    $cur = New-Object System.Windows.Controls.Border
+    $cur.Background = Get-GTBrush $script:GTC.Field
+    $cur.BorderBrush = Get-GTBrush $script:GTC.Border
+    $cur.BorderThickness = New-Object System.Windows.Thickness(1)
+    $cur.CornerRadius = New-Object System.Windows.CornerRadius(8)
+    $cur.Padding = New-Object System.Windows.Thickness(14)
+    $curText = New-Object System.Windows.Controls.TextBlock
+    $curText.Text = $(if (-not $known) { 'CS2 has never been launched from Steam on this account.' }
+        elseif ($opts) { $opts } else { 'None set.' })
+    $curText.FontFamily = New-Object System.Windows.Media.FontFamily('Consolas')
+    $curText.FontSize = 12
+    $curText.TextWrapping = 'Wrap'
+    $curText.Foreground = Get-GTBrush $(if ($opts) { $script:GTC.Text } else { $script:GTC.Dim })
+    $cur.Child = $curText
+
+    $who = $(if ($script:S.Cs2LaunchUser) {
+            if ($script:S.Cs2LaunchUser.PersonaName) { $script:S.Cs2LaunchUser.PersonaName } else { $script:S.Cs2LaunchUser.Id }
+        } else { 'no account' })
+
+    $steamMsg = if ($steamUp) {
+        New-GTMessage 'Steam is open. Close it completely before changing anything here, or it will undo the change when it exits.' warn
+    } elseif ($known) {
+        New-GTMessage 'Steam is closed, so these can be written.' good
+    } else { $null }
+
+    Add-GTPage (New-GTCard -Title 'Launch options' -Stack -Control $cur -Message $steamMsg `
+            -Hint ('localconfig.vdf' + $script:GTSep + $who) `
+            -Desc 'Everything below writes into this line. Anything already in it that this page does not know about is left alone.')
+
+    # --- the switches -----------------------------------------------------
+    Add-GTPage (New-GTSection 'Options')
+
+    foreach ($l in $script:GTCs2Launch) {
+        $id = $l.Id
+        $on = Test-GTCs2LaunchFlag -Options $opts -Pattern $l.Rx
+
+        # The frame rate cap card on the Video tab warns about this from the
+        # other side; it is the one flag here that overrides a file.
+        $msg = $null
+        if ($id -eq 'fpsmax' -and $on -and (Get-GTCvar -Text $script:S.Cs2CfgText -Key $script:GTCs2FpsKey)) {
+            $msg = New-GTMessage 'This runs after autoexec.cfg, so it wins over the fps_max in there.' warn
+        }
+
+        Add-GTPage (New-GTCard -Title $l.L -Desc $l.D -Hint $l.Flag -Message $msg `
+                -Control (New-GTSwitch -Checked $on -Enabled $known -OnChange {
+                    param($state) Set-GTCs2LaunchFlag -Id $id -On $state
+                }.GetNewClosure()))
+    }
+
+    # --- the one that is not a switch -------------------------------------
+    Add-GTPage (New-GTSection 'Reflex')
+
+    $latOff = $known -and $script:S.Cs2Video -and
+    ([string]$script:S.Cs2Video.Table['setting.r_low_latency'] -eq '0')
+    $noReflexOn = Test-GTCs2LaunchFlag -Options $opts -Pattern $script:GTCs2NoReflex.Rx
+
+    $reflexMsg = if (-not (Test-GTCs2NoReflexInStep)) {
+        New-GTMessage $(if ($latOff) {
+                'Reflex is off but -noreflex is not set. Close Steam and set Reflex again on the Video settings tab.'
+            } else {
+                'Reflex is on but -noreflex is still set. Close Steam and set Reflex again on the Video settings tab.'
+            }) warn
+    } else { $null }
+
+    # Deliberately not settable here: two switches for one decision is how
+    # the launch options and the video config end up disagreeing.
+    Add-GTPage (New-GTCard -Title 'Disable Reflex at launch' `
+            -Desc 'Set from the low latency card on the Video settings tab.' `
+            -Hint ($script:GTCs2NoReflex.Flag + $script:GTSep + 'follows setting.r_low_latency') `
+            -Message $reflexMsg `
+            -Control (New-GTSwitch -Checked $noReflexOn -Enabled $false -OnChange { param($state) }))
+}
+

@@ -303,10 +303,19 @@ function Get-GTEpicApps {
         if (-not $text) { continue }
         try { $j = $text | ConvertFrom-Json } catch { continue }
         if (-not $j.InstallLocation) { continue }
+        # AppId is how the launcher names a game's own settings block, built
+        # as namespace:catalogItemId:appName. Taken from the manifest rather
+        # than hardcoded so it is correct on any account and any machine.
+        $appId = $null
+        if ($j.CatalogNamespace -and $j.CatalogItemId -and $j.AppName) {
+            $appId = '{0}:{1}:{2}' -f $j.CatalogNamespace, $j.CatalogItemId, $j.AppName
+        }
         [void]$out.Add([pscustomobject]@{
                 DisplayName = $j.DisplayName
                 Root        = ConvertTo-GTPath $j.InstallLocation
                 Launcher    = 'Epic'
+                AppName     = $j.AppName
+                AppId       = $appId
             })
     }
     return $out
@@ -348,6 +357,24 @@ function Get-GTSteamUsers {
 
 function Test-GTSteamRunning {
     return Test-GTProcess -Name @('steam', 'steamwebhelper')
+}
+
+function Test-GTEpicRunning {
+    return Test-GTProcess -Name @('EpicGamesLauncher', 'EpicWebHelper')
+}
+
+function Get-GTEpicConfigPath {
+    <#
+        The launcher's own settings file, which is where per-game launch
+        arguments live. Epic has shipped it under more than one folder name,
+        so probe rather than assume; this machine uses WindowsEditor.
+    #>
+    $base = Join-Path $env:LOCALAPPDATA 'EpicGamesLauncher\Saved\Config'
+    foreach ($leaf in @('Windows', 'WindowsEditor')) {
+        $p = Join-Path (Join-Path $base $leaf) 'GameUserSettings.ini'
+        if (Test-Path -LiteralPath $p) { return $p }
+    }
+    return $null
 }
 
 function ConvertTo-GTVdfString {
@@ -421,6 +448,31 @@ function Set-GTSteamLaunchOptions {
     return $Text.Substring(0, $bracePos) + $newInner + $Text.Substring($end + 1)
 }
 
+function Get-GTSteamLaunchOptions {
+    <#
+        Reads LaunchOptions for one AppID out of a localconfig.vdf. Returns
+        an empty string when the app has a block but no launch options, and
+        $null when it has no block at all, so "never launched" and "launched
+        with nothing set" stay distinguishable.
+    #>
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Text,
+        [Parameter(Mandatory)][string]$AppId
+    )
+
+    $open = [regex]::Match($Text, '(?m)^(?<ind>[ \t]*)"' + [regex]::Escape($AppId) + '"[ \t]*\r?\n[ \t]*\{')
+    if (-not $open.Success) { return $null }
+
+    $bracePos = $Text.IndexOf('{', $open.Index)
+    $end = Get-GTVdfBlockEnd -Text $Text -OpenIndex $bracePos
+    if ($end -lt 0) { return $null }
+
+    $inner = $Text.Substring($bracePos, $end - $bracePos + 1)
+    $lo = [regex]::Match($inner, '(?m)^[ \t]*"LaunchOptions"[ \t]+"(?<val>(?:[^"\\]|\\.)*)"')
+    if (-not $lo.Success) { return '' }
+    return ($lo.Groups['val'].Value -replace '\\(.)', '$1')
+}
+
 function Get-GTSteamUserForApp {
     <#
         Picks the Steam account to write launch options for: the most
@@ -436,6 +488,84 @@ function Get-GTSteamUserForApp {
         if ([regex]::IsMatch($t, '(?m)^[ \t]*"' + [regex]::Escape($AppId) + '"[ \t]*\r?\n')) { return $u }
     }
     return $null
+}
+
+if (-not ('GameTune.Cpu' -as [type])) {
+    Add-Type -Namespace GameTune -Name Cpu -MemberDefinition @'
+[DllImport("kernel32.dll", SetLastError = true)]
+public static extern bool GetLogicalProcessorInformationEx(
+    int RelationshipType, IntPtr Buffer, ref uint ReturnedLength);
+'@
+}
+
+function Get-GTCoreTypes {
+    <#
+        How many performance and efficiency cores this CPU has.
+
+        There is no WMI property for this: Win32_Processor reports one row
+        per socket and knows nothing about core types.
+        GetLogicalProcessorInformationEx does, and gives each core an
+        EfficiencyClass, where a higher number is a faster core. More than
+        one distinct class means a hybrid CPU.
+
+        The buffer is walked by hand rather than marshalled into a struct.
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX is variable length with a
+        union in it, and every entry carries its own Size, so stepping by
+        that is both simpler and safer than declaring the layout twice.
+
+            +0  Relationship   (0 = RelationProcessorCore)
+            +4  Size
+            +9  EfficiencyClass
+
+        Returns zeroes rather than throwing: this decides whether one card
+        appears, and is not worth failing a launch over.
+    #>
+    $out = [pscustomobject]@{ Performance = 0; Efficiency = 0; Hybrid = $false }
+
+    try {
+        $len = [uint32]0
+        # First call fails with ERROR_INSUFFICIENT_BUFFER and fills in the size.
+        [void][GameTune.Cpu]::GetLogicalProcessorInformationEx(0, [IntPtr]::Zero, [ref]$len)
+        if ($len -le 0) { return $out }
+
+        $buf = [System.Runtime.InteropServices.Marshal]::AllocHGlobal([int]$len)
+        try {
+            if (-not [GameTune.Cpu]::GetLogicalProcessorInformationEx(0, $buf, [ref]$len)) { return $out }
+
+            $classes = @{}
+            $off = 0
+            while ($off -lt [int]$len) {
+                $rel = [System.Runtime.InteropServices.Marshal]::ReadInt32($buf, $off)
+                $size = [System.Runtime.InteropServices.Marshal]::ReadInt32($buf, $off + 4)
+                if ($size -le 0) { break }
+                if ($rel -eq 0) {
+                    $ec = [int][System.Runtime.InteropServices.Marshal]::ReadByte($buf, $off + 9)
+                    if (-not $classes.ContainsKey($ec)) { $classes[$ec] = 0 }
+                    $classes[$ec]++
+                }
+                $off += $size
+            }
+            if ($classes.Count -eq 0) { return $out }
+
+            <#
+                The top class is the performance one; everything below it is
+                an efficiency core, which also covers a CPU with three tiers.
+
+                The cast is load bearing. Hashtable lookup is type sensitive
+                and Measure-Object hands back a Double, so $classes[$top]
+                silently misses every key and the count comes out empty.
+            #>
+            $top = [int](($classes.Keys | Measure-Object -Maximum).Maximum)
+            $out.Performance = [int]$classes[$top]
+            foreach ($k in $classes.Keys) { if ([int]$k -ne $top) { $out.Efficiency += [int]$classes[$k] } }
+            $out.Hybrid = ($classes.Count -gt 1)
+        } finally {
+            [System.Runtime.InteropServices.Marshal]::FreeHGlobal($buf)
+        }
+    } catch {
+        Write-GTLog "Core type query failed: $($_.Exception.Message)" warn
+    }
+    return $out
 }
 
 function Get-GTMachine {
@@ -498,15 +628,21 @@ function Get-GTMachine {
     } catch { }
     if ($cores -le 0) { $cores = [Environment]::ProcessorCount }
 
+    $hybrid = Get-GTCoreTypes
+
     $m = [pscustomobject]@{
         GpuVendor  = $vendor
         GpuName    = $gpuName
         VramGB     = $vramGB
         Cores      = $cores
+        PCores     = $hybrid.Performance
+        ECores     = $hybrid.Efficiency
+        Hybrid     = $hybrid.Hybrid
         RefreshHz  = $refresh
         SavedGames = Get-GTSavedGames
     }
-    Write-GTLog "Machine: $vendor / $gpuName / $vramGB GB VRAM / $cores cores" ok
+    $cpuNote = if ($hybrid.Hybrid) { "$cores cores ($($hybrid.Performance)P + $($hybrid.Efficiency)E)" } else { "$cores cores" }
+    Write-GTLog "Machine: $vendor / $gpuName / $vramGB GB VRAM / $cpuNote" ok
     return $m
 }
 

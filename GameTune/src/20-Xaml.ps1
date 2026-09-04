@@ -636,7 +636,12 @@ $script:GTXaml = @'
           <Border x:Name="StatusBar" Grid.Row="2" Background="{StaticResource bNav}"
                   BorderBrush="{StaticResource bBorder}" BorderThickness="0,1,0,0" Padding="24,9">
             <Grid>
-              <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+              <!--
+                Collapsed on purpose. The controls stay in the tree so
+                FindName and every Set-GTStatus call still resolve; a
+                collapsed parent means neither child ever renders.
+              -->
+              <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Visibility="Collapsed">
                 <TextBlock x:Name="StatusGlyph" Text="&#xE73E;" FontFamily="Segoe MDL2 Assets"
                            FontSize="12" Foreground="{StaticResource bGood}" VerticalAlignment="Center"/>
                 <TextBlock x:Name="StatusText" Text="Ready" Foreground="{StaticResource bSubtext}"
